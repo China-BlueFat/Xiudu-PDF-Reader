@@ -54,6 +54,13 @@ impl Orientation {
     }
 }
 
+/// 色彩模式：只有**支持彩色输出**的打印机才会让用户选这一项
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ColorMode {
+    Color,
+    Mono,
+}
+
 /// 一份打印任务：一份文档、一个页码范围、若干份数
 #[derive(Clone, Debug)]
 pub struct PrintJob {
@@ -67,6 +74,8 @@ pub struct PrintJob {
     /// `Scale::Custom` 时的百分比
     pub percent: u16,
     pub orientation: Orientation,
+    /// 彩色还是黑白（黑白打印机忽略这一项）
+    pub color: ColorMode,
 }
 
 /// 枚举可用打印机（本机 + 已连接的网络打印机），按名称排序
@@ -91,6 +100,17 @@ pub fn default_printer() -> Option<String> {
     None
 }
 
+/// 这台打印机支不支持彩色输出（`DC_COLORDEVICE`）
+#[cfg(windows)]
+pub fn supports_color(printer: &str) -> bool {
+    platform::supports_color(printer)
+}
+
+#[cfg(not(windows))]
+pub fn supports_color(_printer: &str) -> bool {
+    false
+}
+
 /// 把 `doc` 按 `job` 输出到打印机，返回实际输出的张数
 #[cfg(windows)]
 pub fn print(doc: &PdfDoc, job: &PrintJob) -> Result<usize> {
@@ -109,18 +129,21 @@ mod platform {
     use anyhow::{Result, anyhow};
     use windows_sys::Win32::Foundation::GetLastError;
     use windows_sys::Win32::Graphics::Gdi::{
-        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateDCW, DEVMODEW, DM_ORIENTATION, DM_OUT_BUFFER,
-        DMORIENT_LANDSCAPE, DMORIENT_PORTRAIT, DIB_RGB_COLORS, DeleteDC, GetDeviceCaps, HALFTONE,
-        HDC, HORZRES, LOGPIXELSX, LOGPIXELSY, SRCCOPY, SetBrushOrgEx, SetStretchBltMode,
-        StretchDIBits, VERTRES,
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateDCW, DEVMODEW, DMCOLOR_COLOR, DMCOLOR_MONOCHROME,
+        DM_COLOR, DM_ORIENTATION, DM_OUT_BUFFER, DMORIENT_LANDSCAPE, DMORIENT_PORTRAIT,
+        DIB_RGB_COLORS, DeleteDC, GetDeviceCaps, HALFTONE, HDC, HORZRES, LOGPIXELSX, LOGPIXELSY,
+        SRCCOPY, SetBrushOrgEx, SetStretchBltMode, StretchDIBits, VERTRES,
     };
     use windows_sys::Win32::Graphics::Printing::{
         ClosePrinter, DocumentPropertiesW, EnumPrintersW, GetDefaultPrinterW, OpenPrinterW,
         PRINTER_ENUM_CONNECTIONS, PRINTER_ENUM_LOCAL, PRINTER_HANDLE, PRINTER_INFO_4W,
     };
-    use windows_sys::Win32::Storage::Xps::{AbortDoc, DOCINFOW, EndDoc, EndPage, StartDocW, StartPage};
+    use windows_sys::Win32::Storage::Xps::{
+        AbortDoc, DC_COLORDEVICE, DOCINFOW, DeviceCapabilitiesW, EndDoc, EndPage, StartDocW,
+        StartPage,
+    };
 
-    use super::{Orientation, PrintJob, Scale};
+    use super::{ColorMode, Orientation, PrintJob, Scale};
     use crate::engine::PdfDoc;
 
     /// 本机 + 网络打印机，名称去重排序
@@ -199,6 +222,21 @@ mod platform {
         (!name.is_empty()).then_some(name)
     }
 
+    /// 打印机是否支持彩色（`DC_COLORDEVICE` 返回 1 就是彩色机）
+    pub fn supports_color(printer: &str) -> bool {
+        let device: Vec<u16> = printer.encode_utf16().chain(std::iter::once(0)).collect();
+        let flags = unsafe {
+            DeviceCapabilitiesW(
+                device.as_ptr(),
+                std::ptr::null(),
+                DC_COLORDEVICE,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            )
+        };
+        flags > 0
+    }
+
     pub fn print(doc: &PdfDoc, job: &PrintJob) -> Result<usize> {
         if doc.page_count == 0 {
             return Err(anyhow!("这个 PDF 里没有可打印的页面"));
@@ -216,8 +254,10 @@ mod platform {
         // print_one_page 会自己把像素转 90°，保证内容还是正着印出来
         let (first_w, first_h) = doc.page_size(from - 1);
         let landscape = resolve_landscape(job.orientation, first_w, first_h);
+        // 黑白/彩色只在彩色打印机上才往驱动里塞
+        let color = supports_color(printer).then_some(job.color == ColorMode::Color);
 
-        let (hdc, devmode) = create_dc(printer, landscape)?;
+        let (hdc, devmode) = create_dc(printer, landscape, color)?;
         let result = print_pages(hdc, doc, from, to, copies, job);
         unsafe {
             if result.is_err() {
@@ -245,16 +285,25 @@ mod platform {
         }
     }
 
-    /// 建 HDC，并把方向塞进 DEVMODE 一起交给驱动。
+    /// 建 HDC，并把方向 / 色彩塞进 DEVMODE 一起交给驱动。
     ///
     /// DEVMODE 拿不到（老驱动、权限异常）时退回纯 `CreateDCW`：这时纸张方向是打印机
     /// 默认值，`print_one_page` 会把比例不符的页在内存里转 90°。
-    fn create_dc(printer: &str, landscape: Option<bool>) -> Result<(HDC, DevMode)> {
+    fn create_dc(
+        printer: &str,
+        landscape: Option<bool>,
+        color: Option<bool>,
+    ) -> Result<(HDC, DevMode)> {
         let device: Vec<u16> = printer.encode_utf16().chain(std::iter::once(0)).collect();
 
-        if let Some(landscape) = landscape {
+        if landscape.is_some() || color.is_some() {
             if let Some(mut devmode) = DevMode::query(printer) {
-                devmode.set_landscape(landscape);
+                if let Some(landscape) = landscape {
+                    devmode.set_landscape(landscape);
+                }
+                if let Some(color) = color {
+                    devmode.set_color(color);
+                }
                 let hdc = unsafe {
                     CreateDCW(
                         std::ptr::null(),
@@ -356,14 +405,17 @@ mod platform {
         let want_w = page_w / 72.0 * dpi[0];
         let want_h = page_h / 72.0 * dpi[1];
 
-        // 纸张方向由驱动给（DEVMODE）；万一拿不到 DEVMODE，就让内容在内存里转 90°
-        let paper_landscape = area[0] > area[1];
+        // 想要的纸张方向：自动跟随页面，纵向/横向由用户指定。
+        // 纸和页的朝向不一致时，把内容顺时针转 90° 铺满纸面（WPS / Acrobat 也是这个做法），
+        // 预览里的 rotate 用的是同一套判断。
         let page_landscape = want_w > want_h;
-        let rotate = match job.orientation {
-            Orientation::Auto => page_landscape != paper_landscape && (page_w - page_h).abs() > 1.0,
-            Orientation::Portrait => paper_landscape,
-            Orientation::Landscape => !paper_landscape,
+        let square = (page_w - page_h).abs() <= 1.0;
+        let desired_landscape = match job.orientation {
+            Orientation::Auto => page_landscape,
+            Orientation::Portrait => false,
+            Orientation::Landscape => true,
         };
+        let rotate = !square && desired_landscape != page_landscape;
 
         let (content_w, content_h) = if rotate {
             (want_h, want_w)
@@ -516,6 +568,22 @@ mod platform {
                     DMORIENT_LANDSCAPE as i16
                 } else {
                     DMORIENT_PORTRAIT as i16
+                };
+            }
+        }
+
+        /// 改色彩模式：彩色打印机才会走到这里
+        fn set_color(&mut self, color: bool) {
+            if self.buffer.len() < std::mem::size_of::<DEVMODEW>() {
+                return;
+            }
+            let devmode = self.buffer.as_mut_ptr() as *mut DEVMODEW;
+            unsafe {
+                (*devmode).dmFields |= DM_COLOR;
+                (*devmode).dmColor = if color {
+                    DMCOLOR_COLOR
+                } else {
+                    DMCOLOR_MONOCHROME
                 };
             }
         }

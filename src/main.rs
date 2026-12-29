@@ -235,26 +235,6 @@ struct PageTexture {
     handle: egui::TextureHandle,
 }
 
-/// 阅读器里的打印模态：表单本体在 [`printform`]，这里只管开关。
-///
-/// 批量打印不在阅读器里做——那是资源管理器右键菜单 + 独立打印窗口（[`printwin`]）的事。
-struct PrintDialog {
-    open: bool,
-    form: printform::PrintForm,
-    /// 左侧页面预览
-    preview: printform::Preview,
-}
-
-impl Default for PrintDialog {
-    fn default() -> Self {
-        Self {
-            open: false,
-            form: printform::PrintForm::new(false, 0),
-            preview: printform::Preview::default(),
-        }
-    }
-}
-
 struct ReaderApp {
     engine: Option<Engine>,
     doc: Option<PdfDoc>,
@@ -286,7 +266,6 @@ struct ReaderApp {
     pending_copy: Option<String>,
     pending_title: Option<String>,
 
-    print_dialog: PrintDialog,
 }
 
 impl ReaderApp {
@@ -329,7 +308,6 @@ impl ReaderApp {
             error,
             pending_copy: None,
             pending_title: None,
-            print_dialog: PrintDialog::default(),
         };
 
         // 命令行传入的 PDF 优先，其次恢复上次阅读的文件与页码
@@ -511,106 +489,40 @@ impl ReaderApp {
         };
     }
 
-    /// 打开自研打印页面（不再调系统打印对话框）
-    fn open_print_dialog(&mut self) {
-        // 每次打开都换一份新表单：打印机重新枚举、范围回到「全部页」
-        self.print_dialog.form = printform::PrintForm::new(false, self.page_count());
-        self.print_dialog.preview.reset();
-        self.print_dialog.open = true;
-    }
-
-    /// 自研打印页面：表单来自 [`printform`]（和资源管理器右键唤起的小窗口共用）
-    fn show_print_dialog(&mut self, ctx: &egui::Context) {
-        if !self.print_dialog.open {
+    /// 打开打印窗口：和资源管理器右键「打印」用的是**同一个窗口**（同一个可执行文件
+    /// 再起一个 `--print` 进程），因此这里不需要任何打印表单代码。
+    fn open_print_window(&mut self) {
+        let Some(doc) = self.doc.as_ref() else {
+            self.status = "先打开一个 PDF 再打印".to_owned();
             return;
-        }
-
-        let subtitle = self
-            .doc
-            .as_ref()
-            .map(|doc| file_label(&doc.path))
-            .unwrap_or_else(|| "当前文档".to_owned());
-        let scope = printform::FormScope { batch: false };
-
-        let mut action = printform::FormAction::None;
-
-        // 预览：把「这次要打的第一页」渲染成缩略图，放在表单左边
-        let first = self.print_dialog.form.first_page(self.page + 1);
-        if let Some(doc) = self.doc.as_ref() {
-            self.print_dialog.preview.ensure(ctx, doc, first);
-        }
-
-        let modal = egui::Modal::new(egui::Id::new("print-dialog")).show(ctx, |ui| {
-            let width = printform::PREVIEW_W + 14.0 + printform::FORM_W;
-            ui.set_width(width);
-            printform::title(ui, &subtitle);
-            ui.add_space(2.0);
-            ui.horizontal_top(|ui| {
-                self.print_dialog
-                    .preview
-                    .show(ui, egui::vec2(printform::PREVIEW_W, printform::PREVIEW_H));
-                ui.add_space(14.0);
-                ui.vertical(|ui| {
-                    ui.set_width(printform::FORM_W);
-                    action = self.print_dialog.form.ui(ui, &scope, printform::PREVIEW_H);
-                });
-            });
-        });
-
-        if modal.should_close() {
-            action = printform::FormAction::Cancel;
-        }
-        match action {
-            printform::FormAction::Cancel => self.print_dialog.open = false,
-            printform::FormAction::Print => self.start_print(),
-            printform::FormAction::None => {}
-        }
-    }
-
-    /// 打印页面点了「打印」：校验表单后同步输出当前文档
-    fn start_print(&mut self) {
-        let form = &self.print_dialog.form;
-        let printer = form.printer.trim().to_owned();
-        let copies = form.copies();
-        let scale = form.scale;
-        let current_page = self.page + 1;
-
-        if printer.is_empty() {
-            self.print_dialog.form.error =
-                Some("没有可用打印机，请先在 Windows 设置里安装或连接打印机。".to_owned());
-            return;
-        }
-
-        let page_count = self.page_count();
-        if page_count == 0 {
-            self.print_dialog.form.error = Some("先打开一个 PDF 再打印".to_owned());
-            return;
-        }
-
-        let (from, to) = self.print_dialog.form.resolve(page_count, current_page);
-        let job = print::PrintJob {
-            printer: printer.clone(),
-            copies,
-            from,
-            to,
-            scale,
-            percent: self.print_dialog.form.percent(),
-            orientation: self.print_dialog.form.orientation,
         };
-        self.print_dialog.open = false;
-        self.print_dialog.form.error = None;
-        self.status = format!("正在打印第 {from}-{to} 页 × {copies} 份 → {printer}");
+        let path = doc.path.clone();
+        let page = self.page + 1;
 
-        let outcome = self.doc.as_ref().map(|doc| print::print(doc, &job));
-        match outcome {
-            Some(Ok(sheets)) => {
-                self.status = format!("已发送 {sheets} 张 → {printer}");
+        let exe = match std::env::current_exe() {
+            Ok(exe) => exe,
+            Err(err) => {
+                self.status = "打开打印窗口失败".to_owned();
+                self.error = Some(format!("找不到程序自身路径：{err:#}"));
+                return;
             }
-            Some(Err(err)) => {
-                self.status = "打印失败".to_owned();
-                self.error = Some(format!("{err:#}"));
+        };
+
+        let spawned = std::process::Command::new(exe)
+            .arg("--print")
+            .arg(&path)
+            .arg("--page")
+            .arg(page.to_string())
+            .spawn();
+
+        match spawned {
+            Ok(_) => {
+                self.status = format!("已打开打印窗口：{}", file_label(&path));
             }
-            None => {}
+            Err(err) => {
+                self.status = "打开打印窗口失败".to_owned();
+                self.error = Some(format!("启动打印窗口失败：{err:#}"));
+            }
         }
     }
 
@@ -669,7 +581,7 @@ impl ReaderApp {
             }
             Action::RunSearch => self.run_search(ctx),
             Action::ExportPage => self.export_page(),
-            Action::Print => self.open_print_dialog(),
+            Action::Print => self.open_print_window(),
             Action::CopyPageText => {
                 if let Some(doc) = self.doc.as_ref() {
                     match doc.page_text(self.page) {
@@ -907,7 +819,7 @@ impl ReaderApp {
                         }
 
                         if theme::icon_button(ui, Icon::Print)
-                            .on_hover_text("打印（Ctrl+P，应用内置打印页面）")
+                            .on_hover_text("打印（Ctrl+P）")
                             .clicked()
                         {
                             action = Some(Action::Print);
@@ -1454,7 +1366,6 @@ impl eframe::App for ReaderApp {
         });
 
         // 自研打印页面（模态，压在中央面板之上）
-        self.show_print_dialog(&ctx);
 
         if let Some(title) = self.pending_title.take() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));

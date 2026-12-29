@@ -18,7 +18,7 @@
 | 全文搜索 | 跨页检索（单次上限 300 条），结果列表点击跳转，当前页命中处黄色高亮 |
 | 夜间反色 | 一键把页面内容反相成黑底白字，画布背景同步变暗（界面始终保持浅色） |
 | 导出 | 工具栏下载图标或 `Ctrl+E`，把当前页导出为 PNG（按页面尺寸 2 倍像素渲染，约 144 DPI） |
-| 打印 | 工具栏打印机图标或 `Ctrl+P`：应用自己的打印页面（不调系统打印对话框），**左侧是即将输出的页面预览缩略图**，右侧选打印机、份数、页码范围、**方向（自动 / 纵向 / 横向）**与**缩放（适合页面 / 实际大小 / 自定义百分比）**，再逐页光栅化后走 GDI 打印管线输出 |
+| 打印 | 工具栏打印机图标或 `Ctrl+P`：打开**和资源管理器右键「打印」完全同一个**打印窗口（独立进程、不调系统打印对话框），左侧是即将输出的页面预览，右侧选打印机、份数、页码范围、**方向（自动 / 纵向 / 横向）**、**缩放（适合页面 / 实际大小 / 自定义百分比）**与**彩色 / 黑白（仅彩色打印机才出现）**，再逐页光栅化后走 GDI 打印管线输出 |
 | 批量打印 | **在 Windows 资源管理器里**多选 PDF → 右键「打印」→ 弹出独立的打印窗口，按文件名自然排序逐个输出；不打开阅读器主窗口，也不预览 PDF 内容 |
 | 复制文字 | `Ctrl+C` 或右键画布，复制当前页全部文本 |
 | 记忆 | 记住上次打开的文件、页码与反色设置 |
@@ -42,15 +42,17 @@
 
 ## 打印
 
-### 单份打印（阅读器内）
+### 单份打印（阅读器里 `Ctrl+P`）
 
-`Ctrl+P` 或工具栏打印机图标，应用自己的打印页面会盖在主窗口上：左边预览即将打的那一页，右边换打印机、改份数、只印其中几页、选方向与缩放方式：
+`Ctrl+P` 或工具栏打印机图标，阅读器会用**自己这个 exe 再起一个 `--print` 进程**，把当前文件和当前页码传过去——所以阅读器里弹出的就是资源管理器右键那个打印窗口，同一个窗口、同一份代码，不再有「应用内模态」和「右键小窗」两套打印页：
 
-![打印页面](docs/print-dialog.png)
+![打印窗口](docs/print-dialog.png)
 
-打印表单全部自绘（不用系统 `PrintDlg`），而且**不放任何说明文字**：打印机是自绘下拉框（白底弹层、选中行浅蓝底带对勾、默认打印机标「默认」），份数是圆角输入框，「页面范围 / 方向 / 缩放」是三段式分段控件（选中项**纯白底 + 细边框 + 蓝字**），取消 / 打印压到预览面板右下角对齐。
+打印表单全部自绘（不用系统 `PrintDlg`），而且**不放任何说明文字**：打印机是自绘下拉框（白底弹层、选中行浅蓝底带对勾、默认打印机标「默认」），份数是圆角输入框，「页面范围 / 方向 / 缩放 / 色彩」是三段式分段控件（选中项**纯白底 + 细边框 + 蓝字**），取消 / 打印贴窗口右下角，和预览面板底边对齐。
 
-左侧预览（`printform::Preview`）取「这次要打的第一页」：范围选「全部」显示第 1 页，选「当前页」跟着阅读器当前页走，选「自定义」跟着起始页码走；页码一变就重新栅格化（`pdfium` 按 560px 宽渲染后转成 egui 纹理），套上纸白底和投影贴在浅灰底板上，效果对齐 WPS 打印 PDF 时的那块预览。
+窗口高度跟着内容走：`PrintForm::natural_height()` 每帧量出「五行字段 + 分隔线 + 按钮」的真实高度，多出一条「色彩」或展开「自定义」页码范围时，窗口自己长高/缩回，按钮永远完整露在窗口里。
+
+左侧预览（`printform::Preview`）按 WPS 打印 PDF 的逻辑画**这次真正会印出来的那张纸**：取「这次要打的第一页」（范围选「全部」=第 1 页，选「当前页」=阅读器当前页，选「自定义」=起始页码），页码一变就按 560px 宽重新栅格化；纸面比例跟着**方向**走（选「横向」纸就横过来），内容大小跟着**缩放**走（适合页面正好铺满、实际大小 1:1、自定义按百分比放大），纸和页比例不符时内容顺时针转 90°，超出纸面的部分照样裁掉——所以改任何一项设置，预览都会立刻变。
 
 输出效果：
 
@@ -58,7 +60,9 @@
 
 **方向**走驱动层 `DEVMODE`：`OpenPrinterW` + `DocumentPropertiesW` 取默认 `DEVMODEW`，置 `dmFields |= DM_ORIENTATION` 后把 `dmOrientation` 改成横向，再连同 `CreateDCW` 一起交给驱动，所以纸上是真的横向排版（不是把竖版页面硬塞进横纸）。取不到 `DEVMODE` 时退化成纯 `CreateDCW`，并把页面位图顺时针旋转 90° 兜底。「自动」按第一张要打的页判定：宽大于高就横向，正方形保持纵向。
 
-**缩放**三档：适合页面（`min(可打印区 / 页面)`）、实际大小（1.0）、自定义百分比（10%–400%），超出可打印区的部分按居中等比裁边。
+**缩放**三档：适合页面（`min(可打印区 / 页面)`）、实际大小（1.0）、自定义百分比（10%–400%），超出可打印区的部分按居中等比裁边。纸和页朝向不一致时（比如纵向页面选横向纸），内容顺时针转 90° 铺满纸面，和预览里看到的一致。
+
+**色彩**只在彩色打印机上出现：`DeviceCapabilitiesW(DC_COLORDEVICE)` 返回 1 才显示「彩色 / 黑白」这一行，选完把 `dmFields |= DM_COLOR` + `dmColor = DMCOLOR_COLOR / DMCOLOR_MONOCHROME` 塞进 `DEVMODEW`；黑白机（比如 HP M126A）不会摆一条用不上的选项。
 
 ### 批量打印（资源管理器右键）
 
@@ -72,7 +76,7 @@
 
 2. 在资源管理器里选中若干个 PDF（`Ctrl` 点选、框选、`Ctrl+A` 都行），右键 →「打印」。
 
-3. 弹出一个 **650px 宽的独立小窗口**（标题「打印 — 咻DO」）：左边是第一个文件的页面预览，右边是文件名列表、打印设置和「取消 / 打印」按钮，不会打开阅读器主窗口（预览只栅格化一页缩略图，不进入阅读界面）。点「打印」后逐个文件输出，全部完成后自动关窗；有失败文件则列出错误并留一个「关闭」按钮。
+3. 弹出一个 **650px 宽的独立小窗口**（标题「打印 — 咻DO」）：左边是第一个文件的页面预览（和单份打印是同一块预览、同一套设置联动），右边是文件名列表、打印设置和「取消 / 打印」按钮，不会打开阅读器主窗口（预览只栅格化一页缩略图，不进入阅读界面）。点「打印」后逐个文件输出，全部完成后自动关窗；有失败文件则列出错误并留一个「关闭」按钮。
 
 ![批量打印窗口](docs/batch-print.png)
 
@@ -153,7 +157,8 @@ cargo --config 'http.proxy="http://127.0.0.1:7890"' build --release
 ```powershell
 rust-pdf-reader.exe --install-shell     # 安装右键「打印」
 rust-pdf-reader.exe --uninstall-shell   # 卸载
-rust-pdf-reader.exe --print a.pdf b.pdf # 直接唤出批量打印窗口（调试用，不注册菜单也能用）
+rust-pdf-reader.exe --print a.pdf b.pdf # 直接唤出打印窗口（调试用，不注册菜单也能用）
+rust-pdf-reader.exe --print a.pdf --page 3 # 单份打印并带上「当前页」（阅读器 Ctrl+P 走的就是这条）
 ```
 
 注册表位置（静态动词，不依赖 COM 外壳扩展）：
@@ -186,7 +191,7 @@ rust-pdf-reader.exe --info  <input.pdf> [关键词]            # 打印页数/�
 | `Ctrl+O` | 打开文件 |
 | `Ctrl+F` | 聚焦全文搜索框（回车执行） |
 | `Ctrl+E` | 导出当前页 PNG |
-| `Ctrl+P` | 打印（应用内打印页面） |
+| `Ctrl+P` | 打印（打开打印窗口） |
 | `Ctrl+C` | 复制当前页文字 |
 | `Ctrl+滚轮` / 捏合 | 缩放 |
 | `→` `PageDown` `空格` | 下一页 |
@@ -201,14 +206,14 @@ rust-pdf-reader.exe --info  <input.pdf> [关键词]            # 打印页数/�
 
 ```
 src/
-  main.rs      界面与交互：工具栏、画布、侧栏（目录/搜索）、状态栏、单份打印页面、快捷键
+  main.rs      界面与交互：工具栏、画布、侧栏（目录/搜索）、状态栏、快捷键（打印是再起一个 --print 进程）
   theme.rs     Windows 11 浅色主题：配色、排版、图标按钮、圆角输入框、矢量图标兜底
   icons.rs     内嵌 PNG 图标素材 + 纹理缓存（白字形按需着色）
   appicon.rs   应用图标（256px PNG）→ 窗口图标 + 欢迎页 logo 纹理，主窗口与打印窗口共用
   engine.rs    pdfium 封装：库加载、文档打开、页面栅格化、文本与书签、搜索命中矩形
-  print.rs     打印：Win32/GDI 逐页输出 + DEVMODE 方向、缩放策略（其他平台返回不支持）
-  printform.rs 打印表单：左侧页面预览（Preview）+ 自绘打印机下拉、份数、范围、方向、缩放与按钮（无说明文字）
-  printwin.rs  独立打印窗口（--print）：队列汇总、互斥量、逐文件输出、自动关窗
+  print.rs     打印：Win32/GDI 逐页输出 + DEVMODE 方向/色彩、缩放策略（其他平台返回不支持）
+  printform.rs 打印表单：左侧页面预览（Preview，跟方向/缩放联动）+ 自绘打印机下拉、份数、范围、方向、缩放、色彩与按钮（无说明文字）
+  printwin.rs  独立打印窗口（--print，阅读器 Ctrl+P 与资源管理器右键共用）：队列汇总、互斥量、逐文件输出、自动关窗
   shell.rs     资源管理器右键动词的注册/卸载/查询（HKCU 静态动词）
   prefs.rs     偏好持久化（%APPDATA%\rust-pdf-reader\prefs.txt，key<TAB>value）
 build.rs       把 assets/app.ico 与中文版本信息编进 exe（调用 Windows SDK 的 rc.exe）
@@ -241,10 +246,11 @@ pdfium/        运行时动态库
 - **中文字体**：启动时加载系统 `msyh.ttc`（微软雅黑）作为 egui 默认字体，避免中文显示为方框。
 - **指针形状**：画布不接管指针形状——鼠标停在页面上时用系统默认箭头（不变成抓取手型），只有按钮才变手型；拖动平移照旧可用。
 - **打印**（`src/print.rs`，`windows-sys`）：不调 `PrintDlgW`，打印机由界面下拉框给出名字——`EnumPrintersW`（本机+网络，`PRINTER_INFO_4W`）列打印机、`GetDefaultPrinterW` 取默认值；`CreateDCW(null, 名字, …)` 直接拿该打印机的 `HDC`，`GetDeviceCaps` 取 `LOGPIXELSX/Y` 与可打印区 `HORZRES/VERTRES`，每页按纸张 DPI 算目标像素、等比缩放（「适合页面」，或「实际大小 1:1」）后居中，`pdfium` 渲染出的未预乘 RGBA 先合成到白底、转 BGRA 的 `BITMAPINFOHEADER`（`biHeight` 取负表示自上而下），再用 `StretchDIBits`（`HALFTONE`）贴进纸张，`StartPage/EndPage` 逐页提交，`EndDoc` 交给打印队列；份数不依赖驱动的排序功能，自己循环输出保证张数。`DOCINFO` 只写文件主名，避免「打印到 PDF」的默认文件名带应用后缀。
-- **共用打印表单**（`src/printform.rs`）：`PrintForm` 管打印机枚举、份数、范围（全部 / 当前页 / 自定义）、方向与缩放，`FormScope` 只描述这次是单份还是批量（批量模式下没有「当前页」）；表单里不放任何说明文字，选中项一律纯白底 + 细边框 + 蓝字，`取消 / 打印` 用从右往左的布局贴右下角（不靠算 remaining 宽度，窄窗口也不会被切）。`ui()` 返回 `FormAction::{None,Cancel,Print}`，阅读器的 `egui::Modal` 与独立窗口都调它，避免维护两套打印页。
-- **批量打印窗口**（`src/printwin.rs`）：`launch()` 处理 `--print`，只创建一个 560 宽的 viewport，不构造 `ReaderApp`、不加载 PDF 页面；窗口里只有文件名列表 + 表单（多文件时列表最多露 6 行，超出内部滚动；窗口高度按行数算，单文件不留空白）。点「打印」后 `tick()` 每帧推进一个文件（pdfium 是进程级单例，文档句柄不能跨线程，所以串行），完成后汇总「已发送 N 张」，无失败则 1.4s 后自动退出。
+- **共用打印表单**（`src/printform.rs`）：`PrintForm` 管打印机枚举、份数、范围（全部 / 当前页 / 自定义）、方向与缩放，`FormScope` 只描述这次是单份还是批量（批量模式下没有「当前页」）；表单里不放任何说明文字，选中项一律纯白底 + 细边框 + 蓝字，`取消 / 打印` 用从右往左的布局贴右下角（不靠算 remaining 宽度，窄窗口也不会被切）。`ui()` 返回 `FormAction::{None,Cancel,Print}`，只有独立打印窗口调它（阅读器的 `Ctrl+P` 也是把文件和页码交给这个窗口），所以全应用只有一套打印页。
+- **批量打印窗口**（`src/printwin.rs`）：`launch()` 处理 `--print`（可带 `--page N`），只创建一个 650×自适应高度的 viewport（左预览 236 + 表单 366），不构造 `ReaderApp`、不加载 PDF 页面；窗口里只有文件名列表 + 表单（多文件时列表最多露 6 行，超出内部滚动；窗口高度 = 标题栏 + max(预览基准高, 表单自然高 + 列表高) + 16，单文件不留空白）。阅读器的 `Ctrl+P` 就是 `Command::new(current_exe).args(["--print", 文件, "--page", 当前页])`，所以两个入口共用这一个窗口。点「打印」后 `tick()` 每帧推进一个文件（pdfium 是进程级单例，文档句柄不能跨线程，所以串行），完成后汇总「已发送 N 张」，无失败则 1.4s 后自动退出。
 - **右键菜单**（`src/shell.rs`）：`RegCreateKeyExW` / `RegSetValueExW` 写 `HKCU\Software\Classes\SystemFileAssociations\.pdf\shell\XiuduBatchPrint`，默认值即菜单文字（「打印」），`MultiSelectModel=Player` 声明支持多选，`command` 为 `"<exe>" --print "%1"`。静态动词足以覆盖「多选 PDF 右键打印」，不需要写 `IShellExtInit` / `IContextMenu` 那套 COM 外壳扩展，也不用管理员权限。
-- **打印方向与缩放**（`src/print.rs`）：`Scale{FitPage,Actual,Custom}` + `Orientation{Auto,Portrait,Landscape}`。横向靠 `DEVMODE` 下发到驱动（`DocumentPropertiesW` 取默认 → 改 `dmOrientation` → `CreateDCW` 第 4 参传入），拿不到时退回 `CreateDCW` 并在内存里把 RGBA 顺时针转 90°。缩放按可打印区 `HORZRES/VERTRES` 与页面尺寸算比例，居中贴图，超出部分由 GDI 裁边。
+- **打印方向、缩放与色彩**（`src/print.rs`）：`Scale{FitPage,Actual,Custom}` + `Orientation{Auto,Portrait,Landscape}` + `ColorMode{Color,Mono}`。想要的纸张方向 = 自动跟页面 / 纵向 / 横向，靠 `DEVMODE` 下发到驱动（`DocumentPropertiesW` 取默认 → 改 `dmOrientation`、`dmColor` → `CreateDCW` 第 4 参传入）；`DM_COLOR` 只在 `DeviceCapabilitiesW(DC_COLORDEVICE)` 返回 1 的彩色机上才下发。纸和页朝向不一致时（`rotate = !square && 期望朝向 != 页面朝向`）把内容顺时针转 90° 铺满纸面——这条判断在打印和预览里是同一套，所以预览画的就是印出来的样子。缩放按可打印区 `HORZRES/VERTRES` 与页面尺寸算比例，居中贴图，超出部分由 GDI 裁边。
+- **预览联动**（`src/printform.rs`）：`PrintForm::sheet_fit(page)` 把「方向 + 缩放」换算成 `SheetFit{paper, content, rotate}`（pt 单位、可打印区按纸面缩 4%），`Preview::show` 用它在浅灰底板上画截断到纸面的投影纸片；旋转用带旋转 UV 的 `egui::Mesh`，非旋转分支是普通 `painter.image`，两条路都用 `painter.with_clip_rect(纸面)` 裁边。
 - **应用图标**：`tools/make_icon.ps1` 用 `System.Drawing` 把源图缩成 9 个尺寸写进 `assets/app.ico`（≤64 用 32 位 DIB 条目、≥128 用 PNG 压缩条目），`build.rs` 找 Windows SDK 里最新的 `x64\rc.exe` 编译 `$OUT_DIR/app.rc`（`1 ICON` + 中文 VERSIONINFO，必须写成 **UTF-16LE + BOM**，否则 rc 会按字节数错位报 `RC2133`），再用 `cargo:rustc-link-arg` 链接进 exe；运行时窗口图标由 `src/appicon.rs` 从 `assets/app-icon.png` 解出 `IconData` 挂到 `ViewportBuilder::with_icon`。
 - **Win11 一级菜单探索**（`shell-ext/`）：零依赖手写 COM 虚表的 `IExplorerCommand`（`GetTitle` 返回「打印」、`GetIcon` 指向 exe、只对 `.pdf` 返回 `ECS_ENABLED`），`Invoke` 拿 `IShellItemArray` 里的文件系统路径后以 `DETACHED_PROCESS` 起 `rust-pdf-reader.exe --print …`；`dist/AppxManifest.xml` 是稀疏包（`AllowExternalContent` + `runFullTrust` + `com:SurrogateServer` + `desktop5:Verb`）。签名坑位：`uap10:TrustLevel` 必须是属性、`win32App` 不能同时带 `EntryPoint`、现代菜单只认 `desktop5:ItemType`。结论见上面「Win11 一级菜单」提示。
 
@@ -263,7 +269,7 @@ pdfium/        运行时动态库
 - 不支持加密/受保护 PDF 的密码输入流程，不支持 PDF 表单填写与批注。
 - 超大图纸类 PDF 会受 3200px 单页渲染上限约束，放大后不够清晰时可调大 `engine.rs` 中的 `MAX_RENDER_EDGE`。
 - 搜索上限 300 条命中，超长文档需要更精确的关键词。
-- 打印是「整页光栅化」，输出的是位图不是矢量 PDF 内容（所以打印出来的 PDF 里文字不可选中）；页码范围只按起始-结束这一区间处理，`1-3,5` 这类多段范围会被当成 `1-5`。单份打印在 UI 线程同步执行，几百页的大文档会有短时无响应。
+- 打印是「整页光栅化」，输出的是位图不是矢量 PDF 内容（所以打印出来的 PDF 里文字不可选中）；页码范围只按起始-结束这一区间处理，`1-3,5` 这类多段范围会被当成 `1-5`。打印在**独立的 `--print` 进程**里串行跑，阅读器界面不会因为打印而卡住；打印期间那个进程不响应界面操作，属正常。
 - 右键菜单只挂在 `.pdf` 类型上（`SystemFileAssociations\.pdf`），其他扩展名不会出现；菜单项不会出现在桌面空白处或多文件夹混选时。Win11 上它位于「显示更多选项」里（一级菜单只认已签名 MSIX 包），菜单文字是「打印」。
 - 装到新位置后要重新跑一次 `--install-shell`，注册表里的 exe 路径不会自动跟着变。
 - 自定义缩放百分比超出可打印区时是**居中裁边**，不是自动缩到装得下；横向由驱动 `DEVMODE` 决定，个别老驱动忽略 `dmOrientation` 时靠位图旋转兜底，页面会变成 90° 旋转的横版。

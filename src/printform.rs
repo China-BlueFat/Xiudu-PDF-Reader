@@ -1,14 +1,14 @@
-//! 打印页面里的表单本体：打印机、份数、页面范围、方向、缩放。
+//! 打印页面里的表单本体：打印机、份数、页面范围、方向、缩放、彩色/黑白。
 //!
-//! 阅读器里（`Ctrl+P` / 工具栏）是一个模态，资源管理器右键「打印」唤起的是一个
-//! **独立小窗口**——两处共用同一份表单 UI 与校验，避免出现两套打印页。
+//! 阅读器里（`Ctrl+P` / 工具栏）和资源管理器右键「打印」唤起的是**同一个**独立打印窗口
+//! （[`crate::printwin`]），表单与校验只有这一份实现。
 
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Layout, Sense, Stroke,
     StrokeKind, pos2, vec2,
 };
 
-use crate::print::{self, Orientation, Scale};
+use crate::print::{self, ColorMode, Orientation, Scale};
 use crate::theme::{self, ACCENT, ACCENT_SOFT, DIVIDER, FIELD_BG, SURFACE, TEXT, TEXT_WEAK};
 
 /// 页码范围选项
@@ -104,8 +104,11 @@ impl Preview {
     }
 
 
-    /// 画预览面板，`size` 由调用方决定（要和右侧表单同高）
-    pub fn show(&self, ui: &mut egui::Ui, size: egui::Vec2) {
+    /// 画预览面板，`size` 由调用方决定（要和右侧表单同高）。
+    ///
+    /// 和 WPS 的打印预览一个逻辑：**显示的是这次真正会印出来的那一张纸**——方向和
+    /// 缩放一变，纸面比例、内容在纸上的大小跟着变，超出纸面的部分照样被裁掉。
+    pub fn show(&self, ui: &mut egui::Ui, size: egui::Vec2, form: &PrintForm) {
         let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
         let painter = ui.painter();
         painter.rect(
@@ -116,29 +119,60 @@ impl Preview {
             StrokeKind::Inside,
         );
 
+        let inner = rect.shrink(14.0);
+        if inner.width() < 8.0 || inner.height() < 8.0 {
+            return;
+        }
+
+        // 纸张：选「横向」时预览里的纸也跟着横过来
+        let fit = form.sheet_fit(self.page);
+        let scale = (inner.width() / fit.paper.x).min(inner.height() / fit.paper.y);
+        let paper = egui::Rect::from_center_size(inner.center(), fit.paper * scale);
+
+        theme::paint_page_shadow(painter, paper);
+        painter.rect_filled(paper, CornerRadius::same(2), SURFACE);
+
         let Some(texture) = &self.texture else {
             return;
         };
 
-        let area = rect.shrink(14.0);
-        if area.width() < 8.0 || area.height() < 8.0 {
-            return;
-        }
-        let scale = (area.width() / self.page.x).min(area.height() / self.page.y);
-        let paper = egui::Rect::from_center_size(
-            area.center(),
-            vec2(self.page.x * scale, self.page.y * scale),
-        );
+        // 内容按「缩放」摆进纸里，纸张四边之外一律裁掉
+        let printable = paper.shrink2(vec2(paper.width() * 0.02, paper.height() * 0.02));
+        let content = egui::Rect::from_center_size(paper.center(), fit.content * scale);
+        let painter = painter.with_clip_rect(printable);
+        let uv = egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
 
-        theme::paint_page_shadow(painter, paper);
-        painter.rect_filled(paper, CornerRadius::same(2), SURFACE);
-        painter.image(
-            texture.id(),
-            paper,
-            egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-            Color32::WHITE,
-        );
+        if fit.rotate {
+            // 纸和页比例不符：内容顺时针转 90°（和打印时 rotate_90_cw 一个方向）
+            let mut mesh = egui::Mesh::with_texture(texture.id());
+            for (position, uv) in [
+                (content.left_top(), pos2(0.0, 1.0)),
+                (content.right_top(), pos2(0.0, 0.0)),
+                (content.right_bottom(), pos2(1.0, 0.0)),
+                (content.left_bottom(), pos2(1.0, 1.0)),
+            ] {
+                mesh.vertices.push(egui::epaint::Vertex {
+                    pos: position,
+                    uv,
+                    color: Color32::WHITE,
+                });
+            }
+            mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+            painter.add(egui::Shape::mesh(mesh));
+        } else {
+            painter.image(texture.id(), content, uv, Color32::WHITE);
+        }
     }
+}
+
+/// 打印时「纸」和「内容」的几何关系，预览照这个画
+pub struct SheetFit {
+    /// 纸张尺寸（pt），已经按方向摆正
+    pub paper: egui::Vec2,
+    /// 内容在纸上实际占的尺寸（pt），已经按缩放放大/缩小
+    pub content: egui::Vec2,
+    /// 内容要不要在纸上转 90°（横向纸 + 纵向页）
+    pub rotate: bool,
 }
 
 pub struct PrintForm {
@@ -152,7 +186,13 @@ pub struct PrintForm {
     pub orientation: Orientation,
     pub scale: Scale,
     pub percent: String,
+    /// 彩色还是黑白（打印机不支持彩色时这一行不出现）
+    pub color: ColorMode,
+    /// 当前选中的打印机支不支持彩色
+    pub color_supported: bool,
     pub error: Option<String>,
+    /// 上一帧量出来的表单自然高度（不含把按钮压到底部的留白），窗口据此算高度
+    pub last_height: f32,
 }
 
 impl PrintForm {
@@ -166,6 +206,7 @@ impl PrintForm {
             .clone()
             .or_else(|| printers.first().cloned())
             .unwrap_or_default();
+        let color_supported = print::supports_color(&printer);
 
         Self {
             printers,
@@ -183,7 +224,10 @@ impl PrintForm {
             orientation: Orientation::Auto,
             scale: Scale::FitPage,
             percent: "100".to_owned(),
+            color: ColorMode::Color,
+            color_supported,
             error: None,
+            last_height: 0.0,
         }
     }
 
@@ -244,6 +288,67 @@ impl PrintForm {
                 .unwrap_or(1)
                 .max(1)
                 .saturating_sub(1),
+        }
+    }
+
+    /// 表单真正画出来要多高（到分隔线的高度 + 按钮行）；还没画过时返回 0
+    pub fn natural_height(&self) -> f32 {
+        if self.last_height > 0.0 {
+            self.last_height + BUTTON_H
+        } else {
+            0.0
+        }
+    }
+
+    /// 实际交给打印机的色彩模式：黑白打印机不用管这一项
+    pub fn color_mode(&self) -> ColorMode {
+        if self.color_supported {
+            self.color
+        } else {
+            ColorMode::Color
+        }
+    }
+
+    /// 纸和内容怎么摆：把「方向」和「缩放」换算成纸张比例 + 内容占用尺寸，
+    /// 预览靠它跟设置联动（和真正打印时的计算一一对应）
+    pub fn sheet_fit(&self, page: egui::Vec2) -> SheetFit {
+        let width = page.x.max(1.0);
+        let height = page.y.max(1.0);
+
+        // 纸张：方向决定长短边朝哪
+        let landscape = match self.orientation {
+            Orientation::Auto => width > height,
+            Orientation::Portrait => false,
+            Orientation::Landscape => true,
+        };
+        let (long, short) = (width.max(height), width.min(height));
+        let paper = if landscape {
+            vec2(long, short)
+        } else {
+            vec2(short, long)
+        };
+
+        // 纸和页比例不符 → 内容在纸上转 90° 才铺得开
+        let square = (width - height).abs() < 1.0;
+        let rotate = !square && (width > height) != landscape;
+        let upright = if rotate {
+            vec2(height, width)
+        } else {
+            vec2(width, height)
+        };
+
+        // 可打印区按纸面缩 4%（和驱动给的可打印区域差不多）
+        let printable = vec2(paper.x * 0.96, paper.y * 0.96);
+        let factor = match self.scale {
+            Scale::FitPage => (printable.x / upright.x).min(printable.y / upright.y),
+            Scale::Actual => 1.0,
+            Scale::Custom => self.percent() as f32 / 100.0,
+        };
+
+        SheetFit {
+            paper,
+            content: upright * factor,
+            rotate,
         }
     }
 
@@ -374,6 +479,18 @@ impl PrintForm {
             }
         });
 
+        // 色彩：只有彩色打印机才给这一项，黑白机不摆一条废选项
+        if self.color_supported {
+            ui.horizontal(|ui| {
+                field_label(ui, "色彩");
+                segmented(
+                    ui,
+                    &[(ColorMode::Color, "彩色"), (ColorMode::Mono, "黑白")],
+                    &mut self.color,
+                );
+            });
+        }
+
         if let Some(message) = &self.error {
             ui.add_space(4.0);
             ui.colored_label(Color32::from_rgb(0xC4, 0x2B, 0x1C), message);
@@ -381,9 +498,12 @@ impl PrintForm {
 
         ui.add_space(10.0);
         ui.separator();
+        // 记下到分隔线为止用掉的高度（不含把按钮压到底部的留白、也不含按钮行），
+        // 窗口高度 = 这里 + BUTTON_H，和真正画出来的高度一致
+        self.last_height = ui.cursor().top() - top;
         // 把「取消 / 打印」压到内容底部：先吃掉右侧列剩下的高度，
         // 这样单文件（内容比预览矮）时按钮和预览图底边对齐，不会浮在中间
-        let rest = min_height - (ui.cursor().top() - top) - 34.0;
+        let rest = min_height - (ui.cursor().top() - top) - BUTTON_H;
         if rest > 0.0 {
             ui.add_space(rest);
         }
@@ -396,7 +516,7 @@ impl PrintForm {
             }
             ui.add_space(2.0);
             let cancel_button = egui::Button::new(egui::RichText::new("取消").size(14.0))
-                .min_size(vec2(88.0, 34.0))
+                .min_size(vec2(88.0, BUTTON_H))
                 .corner_radius(CornerRadius::same(6));
             if ui.add(cancel_button).clicked() {
                 action = FormAction::Cancel;
@@ -544,6 +664,8 @@ impl PrintForm {
 
         if let Some(name) = picked {
             self.printer = name;
+            // 换打印机就重新问一次「支不支持彩色」，色彩那一行跟着出现/消失
+            self.color_supported = print::supports_color(&self.printer);
         }
     }
 }
@@ -561,15 +683,13 @@ fn truncate(text: &str, max_chars: usize) -> String {
     result
 }
 
-/// 表单标题（两处共用，保证外观一致）
-pub fn title(ui: &mut egui::Ui, subtitle: &str) {
-    ui.label(egui::RichText::new("打印").size(18.0).strong().color(TEXT));
-    ui.add_space(2.0);
-    ui.label(egui::RichText::new(subtitle).size(12.0).color(TEXT_WEAK));
-    ui.add_space(8.0);
-    ui.separator();
-    ui.add_space(8.0);
-}
+/// 底部「取消 / 打印」这一行的高度
+pub const BUTTON_H: f32 = 34.0;
+/// 表单五行字段（打印机/份数/页面范围/方向/缩放）+ 分隔线 + 按钮的基准高度：
+/// 开窗时先按它算初始尺寸，之后每帧用 [`PrintForm::natural_height`] 的实测值校正
+pub const BASE_ROWS_H: f32 = 226.0;
+/// 多一行选项（色彩、自定义范围）大约多出来的高度
+pub const EXTRA_ROW_H: f32 = 32.0;
 
 /// 分段控件：浅灰轨道里一排小按钮，选中项**纯白底** + 细边框 + 蓝字
 fn segmented<T: Copy + PartialEq>(ui: &mut egui::Ui, options: &[(T, &str)], current: &mut T) {

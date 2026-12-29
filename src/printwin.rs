@@ -32,8 +32,6 @@ const WINDOW_TITLE: &str = "打印 — 咻DO";
 const WINDOW_WIDTH: f32 = 650.0;
 /// 标题栏高度（标题 + 文件名）
 const HEADER_H: f32 = 62.0;
-/// 表单本体高度（五行字段 + 分隔线 + 按钮，不含文件列表）
-const ROWS_H: f32 = 285.0;
 /// 开窗口前先等这么久没新文件，抓「同一批几乎同时触发」的其他进程
 const COLLECT_QUIET: Duration = Duration::from_millis(120);
 /// 这段等待的总超时，兜住极端情况
@@ -45,16 +43,34 @@ const QUEUE_STALE: Duration = Duration::from_secs(60);
 /// 打印成功后停留多久自动关窗（有失败则保持打开，让用户看到原因）
 const AUTO_CLOSE: Duration = Duration::from_millis(1400);
 
-/// `--print` 入口：整理文件 → 选汇总者 → 收队列 → 开窗口打印
+/// `--print` 入口：整理文件 → 选汇总者 → 收队列 → 开窗口打印。
+///
+/// 阅读器里的「打印」（`Ctrl+P` / 工具栏）也走这里：它用同一个可执行文件再起一个
+/// `--print` 进程，所以两个入口看到的是**同一个打印窗口**，只有一份实现。
 pub fn launch(args: &[String]) {
-    let mut files: Vec<PathBuf> = args
-        .iter()
-        .map(PathBuf::from)
-        .filter(|path| path.is_file() && crate::is_pdf(path))
-        .collect();
+    let mut files: Vec<PathBuf> = Vec::new();
+    // 阅读器传进来的「当前页」：页面范围选「当前页」时打的就是它
+    let mut current_page = 1usize;
+
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--page" => {
+                if let Some(page) = iter.next().and_then(|value| value.parse::<usize>().ok()) {
+                    current_page = page.max(1);
+                }
+            }
+            other => {
+                let path = PathBuf::from(other);
+                if path.is_file() && crate::is_pdf(&path) {
+                    files.push(path);
+                }
+            }
+        }
+    }
 
     if files.is_empty() {
-        eprintln!("用法：rust-pdf-reader --print <a.pdf> [b.pdf ...]");
+        eprintln!("用法：rust-pdf-reader --print <a.pdf> [b.pdf ...] [--page N]");
         std::process::exit(1);
     }
 
@@ -81,7 +97,7 @@ pub fn launch(args: &[String]) {
         std::process::exit(1);
     }
 
-    let height = window_height(paths.len());
+    let height = window_height(initial_rows_h(), paths.len());
     let options = eframe::NativeOptions {
         viewport: crate::appicon::apply(
             egui::ViewportBuilder::default()
@@ -95,12 +111,26 @@ pub fn launch(args: &[String]) {
     let result = eframe::run_native(
         WINDOW_TITLE,
         options,
-        Box::new(move |cc| Ok(Box::new(PrintWindow::new(cc, paths, collector)) as Box<dyn eframe::App>)),
+        Box::new(move |cc| {
+            Ok(Box::new(PrintWindow::new(cc, paths, current_page, collector))
+                as Box<dyn eframe::App>)
+        }),
     );
     if let Err(err) = result {
         eprintln!("打开打印窗口失败：{err:#}");
         std::process::exit(1);
     }
+}
+
+/// 开窗时的表单高度估计：彩色打印机多一条「色彩」选项
+fn initial_rows_h() -> f32 {
+    let printer = print::default_printer().unwrap_or_default();
+    printform::BASE_ROWS_H
+        + if print::supports_color(&printer) {
+            printform::EXTRA_ROW_H
+        } else {
+            0.0
+        }
 }
 
 /// 文件列表统一处理：去重 + 按文件名自然序（第2章 在 第10章 之前）
@@ -120,13 +150,13 @@ fn list_height(count: usize) -> f32 {
 }
 
 /// 配置区的实际高度：预览与表单左右并排，取两者更高的一边
-fn content_height(count: usize) -> f32 {
-    (ROWS_H + list_height(count)).max(printform::PREVIEW_H)
+fn content_height(rows_h: f32, count: usize) -> f32 {
+    (rows_h + list_height(count)).max(printform::PREVIEW_H)
 }
 
-/// 窗口高度跟着文件数走，单文件时不留下大块空白
-fn window_height(count: usize) -> f32 {
-    HEADER_H + content_height(count) + 16.0
+/// 窗口高度跟着文件数与表单行数走，单文件时不留下大块空白
+fn window_height(rows_h: f32, count: usize) -> f32 {
+    HEADER_H + content_height(rows_h, count) + 16.0
 }
 
 /// 打印进度（每帧推进一个文件，和阅读器里的批量打印同一个套路）
@@ -149,6 +179,12 @@ struct Report {
 struct PrintWindow {
     paths: Vec<PathBuf>,
     form: PrintForm,
+    /// 阅读器带过来的「当前页」（1 基），页面范围选「当前页」时打这一页
+    current_page: usize,
+    /// 上一帧量出来的表单自然高度，窗口高度靠它保持贴合
+    rows_h: f32,
+    /// 上一次已经请求过的配置区高度，变了才重新设窗口尺寸
+    content_h: f32,
     run: Option<Run>,
     report: Option<Report>,
     /// 预览用的页面缩略图（左栏）
@@ -166,15 +202,24 @@ struct PrintWindow {
 }
 
 impl PrintWindow {
-    fn new(cc: &eframe::CreationContext<'_>, paths: Vec<PathBuf>, collector: Collector) -> Self {
+    fn new(
+        cc: &eframe::CreationContext<'_>,
+        paths: Vec<PathBuf>,
+        current_page: usize,
+        collector: Collector,
+    ) -> Self {
         crate::install_fonts(&cc.egui_ctx);
         theme::apply(&cc.egui_ctx);
         crate::icons::init(&cc.egui_ctx);
 
-        let batch = paths.len() > 1;
+        let batch_count = paths.len();
+        let batch = batch_count > 1;
         Self {
             form: PrintForm::new(batch, 1),
             paths,
+            current_page,
+            rows_h: initial_rows_h(),
+            content_h: content_height(initial_rows_h(), batch_count),
             run: None,
             report: None,
             preview: printform::Preview::default(),
@@ -201,7 +246,7 @@ impl PrintWindow {
 
     /// 预览「这次要打的第一页」——多文件时预览列表里的第一个文件
     fn ensure_preview(&mut self, ctx: &egui::Context) {
-        let first_page = self.form.first_page(1);
+        let first_page = self.form.first_page(self.current_page);
         let Some(path) = self.paths.first().cloned() else {
             return;
         };
@@ -262,7 +307,7 @@ impl PrintWindow {
             self.form = PrintForm::new(self.paths.len() > 1, 1);
             self.preview_doc = None;
             self.preview.reset();
-            let height = window_height(self.paths.len());
+            let height = window_height(self.rows_h, self.paths.len());
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(
                 WINDOW_WIDTH, height,
             )));
@@ -322,7 +367,7 @@ impl PrintWindow {
         let path = self.paths[run.index].clone();
         let outcome = match (&run.engine, &run.engine_error) {
             (Some(engine), _) => engine.open(&path).and_then(|doc| {
-                let (from, to) = self.form.resolve(doc.page_count, 1);
+                let (from, to) = self.form.resolve(doc.page_count, self.current_page);
                 let job = print::PrintJob {
                     printer: self.form.printer.clone(),
                     copies: self.form.copies(),
@@ -331,6 +376,7 @@ impl PrintWindow {
                     scale: self.form.scale,
                     percent: self.form.percent(),
                     orientation: self.form.orientation,
+                    color: self.form.color_mode(),
                 };
                 print::print(&doc, &job)
             }),
@@ -516,15 +562,26 @@ impl eframe::App for PrintWindow {
 
                 // 配置阶段：左预览、右侧列表 + 表单
                 self.ensure_preview(&ctx);
-                let height = content_height(self.paths.len());
-                let form_height = height - list_height(self.paths.len());
+                // 表单自然高度用上一帧的实测值：色彩行出现、范围展开时会跟着变
+                if self.form.natural_height() > 0.0 {
+                    self.rows_h = self.form.natural_height();
+                }
+                let count = self.paths.len();
+                let height = content_height(self.rows_h, count);
+                // 内容高度变了就重设窗口尺寸，保证按钮始终完整露在窗口里
+                if (height - self.content_h).abs() > 0.5 {
+                    self.content_h = height;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(
+                        WINDOW_WIDTH,
+                        HEADER_H + height + 16.0,
+                    )));
+                }
+                let form_height = height - list_height(count);
                 let scope = self.scope();
                 let mut action = FormAction::None;
                 ui.horizontal_top(|ui| {
-                    self.preview.show(
-                        ui,
-                        vec2(printform::PREVIEW_W, height.min(ui.available_height().max(220.0))),
-                    );
+                    self.preview
+                        .show(ui, vec2(printform::PREVIEW_W, height), &self.form);
                     ui.add_space(14.0);
                     ui.vertical(|ui| {
                         ui.set_width(printform::FORM_W);
