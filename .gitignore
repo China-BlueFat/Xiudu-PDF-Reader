@@ -1,0 +1,10 @@
+/target
+/pdfium/*.tgz
+/pdfium/licenses/
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db

@@ -1,0 +1,38 @@
+[package]
+name = "rust-pdf-reader"
+version = "0.1.0"
+edition = "2024"
+description = "基于 Rust + egui + pdfium 的桌面 PDF 阅读器"
+
+[dependencies]
+anyhow = "1"
+eframe = { version = "0.35", default-features = false, features = [
+    "glow",
+    "default_fonts",
+] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+pdfium-render = "0.9"
+rfd = "0.18"
+
+# 打印：Windows 上用 PrintDlgW 选打印机，再用 GDI 把每一页贴到打印机 DC 上
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_Controls_Dialogs",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_Storage_Xps",
+    "Win32_System_Memory",
+] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true
+
+[profile.dev]
+# 渲染热点集中在少数函数上，dev 构建也开一点优化，避免翻页明显卡顿
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2
