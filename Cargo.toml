@@ -24,6 +24,11 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_WindowsAndMessaging",
     "Win32_Storage_Xps",
     "Win32_System_Memory",
+    # 资源管理器右键菜单：写 HKCU 注册表
+    "Win32_System_Registry",
+    "Win32_Security",
+    # 多选打印的进程汇总：命名互斥量
+    "Win32_System_Threading",
 ] }
 
 [profile.release]

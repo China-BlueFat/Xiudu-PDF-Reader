@@ -1,0 +1,614 @@
+//! 资源管理器右键「批量打印」唤起的**独立打印窗口**。
+//!
+//! 为什么单独一个窗口：右键打印时用户根本没打算看 PDF 内容，所以这里既不起阅读器
+//! 主窗口、也不加载页面画布，只显示「要打印哪些文件 + 打印设置」。
+//!
+//! 多选打印的进程模型：
+//! - `MultiSelectModel=Player` 时 Explorer 会把所有选中文件塞进**一个**进程；
+//! - 个别场景（按文件逐个调用、拖到 exe 上）会变成**每个文件一个进程**。
+//!
+//! 为了两种情况都只出现一个窗口、且按文件名排序打印：
+//! 1. 每个进程先把自己那批文件写进队列文件（`%LOCALAPPDATA%\rust-pdf-reader\print-queue`）；
+//! 2. 再用命名互斥量选出一个「汇总者」，它在**配置阶段一直持有**这个互斥量，
+//!    所以后来的进程只会把文件塞进队列就退出，不会再开第二个窗口；
+//! 3. 汇总窗口在用户还没点「打印」之前，每 [SCAN_INTERVAL] 扫一次队列，
+//!    把后到的文件并进列表并重新排序；
+//! 4. 一点「打印」就释放互斥量，并按列表顺序（= 文件名自然序）逐个输出。
+
+use std::path::PathBuf;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use anyhow::{Result, anyhow};
+use eframe::egui::{self, Margin, vec2};
+
+use crate::engine::Engine;
+use crate::print;
+use crate::printform::{FormAction, FormScope, PrintForm};
+use crate::theme::{self, TEXT, TEXT_WEAK};
+
+/// 窗口标题
+const WINDOW_TITLE: &str = "打印 — 绣读";
+/// 窗口宽度
+const WINDOW_WIDTH: f32 = 560.0;
+/// 开窗口前先等这么久没新文件，抓「同一批几乎同时触发」的其他进程
+const COLLECT_QUIET: Duration = Duration::from_millis(120);
+/// 这段等待的总超时，兜住极端情况
+const COLLECT_MAX: Duration = Duration::from_millis(500);
+/// 配置阶段扫队列的间隔（后到的文件会并进列表）
+const SCAN_INTERVAL: Duration = Duration::from_millis(180);
+/// 队列文件超过这个年龄还没人收，视为上次崩溃的残留，直接丢掉
+const QUEUE_STALE: Duration = Duration::from_secs(60);
+/// 打印成功后停留多久自动关窗（有失败则保持打开，让用户看到原因）
+const AUTO_CLOSE: Duration = Duration::from_millis(1400);
+
+/// `--print` 入口：整理文件 → 选汇总者 → 收队列 → 开窗口打印
+pub fn launch(args: &[String]) {
+    let mut files: Vec<PathBuf> = args
+        .iter()
+        .map(PathBuf::from)
+        .filter(|path| path.is_file() && crate::is_pdf(path))
+        .collect();
+
+    if files.is_empty() {
+        eprintln!("用法：rust-pdf-reader --print <a.pdf> [b.pdf ...]");
+        std::process::exit(1);
+    }
+
+    // 先把本次拿到的文件落盘：汇总者（可能是别的进程）会把它们一起收上来
+    if let Err(err) = enqueue(&files) {
+        eprintln!("写入打印队列失败：{err:#}");
+    }
+
+    // 汇总者一直持有互斥量到用户点「打印」/关窗口，保证同一时刻只有一个打印窗口
+    let Some(collector) = Collector::acquire() else {
+        // 已经有打印窗口在等着，文件已进队列，本次静默退出
+        std::process::exit(0);
+    };
+
+    let mut paths = collect_all(COLLECT_QUIET, COLLECT_MAX);
+    if paths.is_empty() {
+        // 队列读写失败时，至少把本次命令行里的文件打出来
+        paths.append(&mut files);
+    }
+    normalize(&mut paths);
+
+    if paths.is_empty() {
+        eprintln!("没有可打印的 PDF");
+        std::process::exit(1);
+    }
+
+    let height = window_height(paths.len());
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([WINDOW_WIDTH, height])
+            .with_min_inner_size([460.0, 360.0])
+            .with_title(WINDOW_TITLE),
+        ..Default::default()
+    };
+
+    let result = eframe::run_native(
+        WINDOW_TITLE,
+        options,
+        Box::new(move |cc| Ok(Box::new(PrintWindow::new(cc, paths, collector)) as Box<dyn eframe::App>)),
+    );
+    if let Err(err) = result {
+        eprintln!("打开打印窗口失败：{err:#}");
+        std::process::exit(1);
+    }
+}
+
+/// 文件列表统一处理：去重 + 按文件名自然序（第2章 在 第10章 之前）
+fn normalize(paths: &mut Vec<PathBuf>) {
+    paths.sort_by(|a, b| crate::natural_cmp(&crate::file_label(a), &crate::file_label(b)));
+    paths.dedup();
+}
+
+/// 窗口高度跟着文件数走，单文件时不留下大块空白
+fn window_height(count: usize) -> f32 {
+    if count > 1 {
+        // 表单本体约 372，加上「列表标题 + 边框留白 + 每行 20」（7 行以上改成内部滚动）
+        372.0 + 30.0 + (count.min(7) as f32) * 20.0 + 10.0
+    } else {
+        372.0
+    }
+}
+
+/// 打印进度（每帧推进一个文件，和阅读器里的批量打印同一个套路）
+struct Run {
+    engine: Option<Engine>,
+    engine_error: Option<String>,
+    index: usize,
+    sheets: usize,
+    failures: Vec<String>,
+}
+
+/// 打印结束后的结果
+struct Report {
+    sheets: usize,
+    total: usize,
+    failures: Vec<String>,
+    since: Instant,
+}
+
+struct PrintWindow {
+    paths: Vec<PathBuf>,
+    form: PrintForm,
+    run: Option<Run>,
+    report: Option<Report>,
+    /// 配置阶段持有：保证只有一个打印窗口，并让后来的进程只能排队
+    collector: Option<Collector>,
+    /// 下次扫队列的时间点
+    next_scan: Instant,
+}
+
+impl PrintWindow {
+    fn new(cc: &eframe::CreationContext<'_>, paths: Vec<PathBuf>, collector: Collector) -> Self {
+        crate::install_fonts(&cc.egui_ctx);
+        theme::apply(&cc.egui_ctx);
+        crate::icons::init(&cc.egui_ctx);
+
+        let batch = paths.len() > 1;
+        Self {
+            form: PrintForm::new(batch, 1),
+            paths,
+            run: None,
+            report: None,
+            collector: Some(collector),
+            next_scan: Instant::now() + SCAN_INTERVAL,
+        }
+    }
+
+    fn subtitle(&self) -> String {
+        let count = self.paths.len();
+        if count > 1 {
+            format!("批量打印 {count} 个文件 · 按文件名顺序输出")
+        } else {
+            self.paths
+                .first()
+                .map(|path| crate::file_label(path))
+                .unwrap_or_else(|| "没有文件".to_owned())
+        }
+    }
+
+    fn scope(&self) -> FormScope {
+        FormScope {
+            batch: self.paths.len() > 1,
+            file_count: self.paths.len(),
+            current_page: 1,
+            doc_pages: 1,
+        }
+    }
+
+    /// 配置阶段扫队列：把后到的文件并进来（第二个进程走的就是这条路）
+    fn scan_queue(&mut self, ctx: &egui::Context) {
+        if self.run.is_some() || self.report.is_some() {
+            return;
+        }
+        let now = Instant::now();
+        if now < self.next_scan {
+            ctx.request_repaint_after(self.next_scan - now);
+            return;
+        }
+        self.next_scan = now + SCAN_INTERVAL;
+
+        let incoming = drain_queue();
+        if incoming.is_empty() {
+            ctx.request_repaint_after(SCAN_INTERVAL);
+            return;
+        }
+
+        let before = self.paths.len();
+        for path in incoming {
+            if !self.paths.contains(&path) {
+                self.paths.push(path);
+            }
+        }
+        if self.paths.len() != before {
+            normalize(&mut self.paths);
+            self.form = PrintForm::new(self.paths.len() > 1, 1);
+            let height = window_height(self.paths.len());
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(
+                WINDOW_WIDTH, height,
+            )));
+        }
+        ctx.request_repaint();
+    }
+
+    fn start(&mut self, ctx: &egui::Context) {
+        if self.form.printer.trim().is_empty() {
+            self.form.error =
+                Some("没有可用打印机，请先在 Windows 设置里安装或连接打印机。".to_owned());
+            return;
+        }
+        self.form.error = None;
+        // 开打了就不再收新文件，同时放开互斥量，别挡住下一次打印
+        self.collector = None;
+        let _ = ctx;
+
+        // pdfium 是进程级单例，这里只为打印把引擎加载一次
+        let (engine, engine_error) = match Engine::load() {
+            Ok(engine) => (Some(engine), None),
+            Err(err) => (None, Some(format!("{err:#}"))),
+        };
+
+        self.run = Some(Run {
+            engine,
+            engine_error,
+            index: 0,
+            sheets: 0,
+            failures: Vec::new(),
+        });
+    }
+
+    /// 每帧调用：处理一个文件后请求重绘，界面不会假死
+    fn tick(&mut self, ctx: &egui::Context) {
+        let Some(mut run) = self.run.take() else {
+            return;
+        };
+
+        if run.index >= self.paths.len() {
+            self.report = Some(Report {
+                sheets: run.sheets,
+                total: self.paths.len(),
+                failures: run.failures,
+                since: Instant::now(),
+            });
+            return;
+        }
+
+        let path = self.paths[run.index].clone();
+        let outcome = match (&run.engine, &run.engine_error) {
+            (Some(engine), _) => engine.open(&path).and_then(|doc| {
+                let (from, to) = self.form.resolve(doc.page_count, 1);
+                let job = print::PrintJob {
+                    printer: self.form.printer.clone(),
+                    copies: self.form.copies(),
+                    from,
+                    to,
+                    scale: self.form.scale,
+                };
+                print::print(&doc, &job)
+            }),
+            (None, Some(message)) => Err(anyhow!("{message}")),
+            (None, None) => Err(anyhow!("pdfium 动态库未加载，无法打开 PDF")),
+        };
+
+        match outcome {
+            Ok(sheets) => run.sheets += sheets,
+            Err(err) => run
+                .failures
+                .push(format!("{}：{err:#}", crate::file_label(&path))),
+        }
+        run.index += 1;
+
+        self.run = Some(run);
+        ctx.request_repaint();
+    }
+
+    fn show_header(&mut self, ui: &mut egui::Ui) {
+        let subtitle = self.subtitle();
+        egui::Panel::top(egui::Id::new("print-header"))
+            .frame(
+                egui::Frame::NONE
+                    .fill(theme::SURFACE)
+                    .inner_margin(Margin::symmetric(14, 10)),
+            )
+            .show(ui, |ui| {
+                ui.label(egui::RichText::new("打印").size(18.0).strong().color(TEXT));
+                ui.add_space(2.0);
+                ui.label(egui::RichText::new(subtitle).size(12.0).color(TEXT_WEAK));
+            });
+    }
+
+    fn show_file_list(&self, ui: &mut egui::Ui) {
+        if self.paths.len() <= 1 {
+            return;
+        }
+        ui.label(
+            egui::RichText::new(format!("按文件名排序，共 {} 个", self.paths.len()))
+                .size(11.0)
+                .color(theme::TEXT_DISABLED),
+        );
+        ui.add_space(3.0);
+        egui::Frame::NONE
+            .fill(theme::FIELD_BG)
+            .stroke(egui::Stroke::new(1.0, theme::DIVIDER))
+            .corner_radius(egui::CornerRadius::same(6))
+            .inner_margin(Margin::symmetric(8, 6))
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .max_height(140.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        for (index, path) in self.paths.iter().enumerate() {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(format!("{}.", index + 1))
+                                        .size(12.0)
+                                        .color(theme::TEXT_DISABLED),
+                                );
+                                ui.label(
+                                    egui::RichText::new(crate::file_label(path))
+                                        .size(12.5)
+                                        .color(TEXT),
+                                );
+                            });
+                        }
+                    });
+            });
+        ui.add_space(8.0);
+    }
+}
+
+impl eframe::App for PrintWindow {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.show_header(ui);
+
+        // 后到的文件并进列表（配置阶段）
+        self.scan_queue(&ctx);
+        // 每帧推进一个文件
+        self.tick(&ctx);
+
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::NONE
+                    .fill(theme::SURFACE)
+                    .inner_margin(Margin::symmetric(14, 8)),
+            )
+            .show(ui, |ui| {
+                if let Some(report) = &self.report {
+                    let ok = report.failures.is_empty();
+                    ui.add_space(6.0);
+                    if ok {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "已发送 {} 张纸到「{}」",
+                                report.sheets, self.form.printer
+                            ))
+                            .size(14.0)
+                            .color(TEXT),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new("打印完成后这个窗口会自动关闭")
+                                .size(12.0)
+                                .color(TEXT_WEAK),
+                        );
+                    } else {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "成功 {}/{} 个文件，其余打印失败",
+                                report.total.saturating_sub(report.failures.len()),
+                                report.total
+                            ))
+                            .size(14.0)
+                            .color(TEXT),
+                        );
+                        ui.add_space(6.0);
+                        egui::ScrollArea::vertical()
+                            .max_height(240.0)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                for failure in &report.failures {
+                                    ui.colored_label(
+                                        egui::Color32::from_rgb(0xC4, 0x2B, 0x1C),
+                                        failure,
+                                    );
+                                }
+                            });
+                    }
+
+                    ui.add_space(12.0);
+                    ui.separator();
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space((ui.available_width() - 100.0).max(0.0));
+                        let button = egui::Button::new(egui::RichText::new("关闭").size(14.0))
+                            .min_size(vec2(100.0, 34.0))
+                            .corner_radius(egui::CornerRadius::same(6));
+                        if ui.add(button).clicked() {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                    });
+
+                    // 成功时留一小会儿让人看清结果，再自动关窗
+                    if ok {
+                        let elapsed = report.since.elapsed();
+                        if elapsed >= AUTO_CLOSE {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        } else {
+                            ctx.request_repaint_after(AUTO_CLOSE - elapsed);
+                        }
+                    }
+                    return;
+                }
+
+                if let Some(run) = &self.run {
+                    let total = self.paths.len();
+                    let position = (run.index + 1).min(total);
+                    let name = self
+                        .paths
+                        .get(run.index)
+                        .map(|path| crate::file_label(path))
+                        .unwrap_or_default();
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(
+                            egui::RichText::new(format!("正在打印 {position}/{total}：{name}"))
+                                .size(13.0)
+                                .color(TEXT),
+                        );
+                    });
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "已发送 {} 张 → {}",
+                            run.sheets, self.form.printer
+                        ))
+                        .size(12.0)
+                        .color(TEXT_WEAK),
+                    );
+                    ui.add_space(10.0);
+                    ui.add(
+                        egui::ProgressBar::new(position as f32 / total.max(1) as f32)
+                            .desired_width(f32::INFINITY)
+                            .show_percentage(),
+                    );
+                    ctx.request_repaint();
+                    return;
+                }
+
+                // 配置阶段
+                self.show_file_list(ui);
+                let scope = self.scope();
+                match self.form.ui(ui, &scope) {
+                    FormAction::Print => self.start(&ctx),
+                    FormAction::Cancel => {
+                        // 取消时把还没打的文件从队列里丢掉，免得下次突然冒出来
+                        let _ = drain_queue();
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    FormAction::None => {}
+                }
+            });
+    }
+}
+
+// ---------- 打印队列 ----------
+
+/// 队列目录：`%LOCALAPPDATA%\rust-pdf-reader\print-queue`
+fn queue_dir() -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("rust-pdf-reader").join("print-queue")
+}
+
+/// 把本次进程拿到的文件写成一个队列文件
+fn enqueue(files: &[PathBuf]) -> Result<()> {
+    let dir = queue_dir();
+    std::fs::create_dir_all(&dir)?;
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let name = format!("{}-{stamp}.txt", std::process::id());
+    let body = files
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(dir.join(name), body)?;
+    Ok(())
+}
+
+/// 开窗前收一轮队列：一直收到「连续 `quiet` 没有新文件」为止（总超时 `max_wait`）
+fn collect_all(quiet: Duration, max_wait: Duration) -> Vec<PathBuf> {
+    let start = Instant::now();
+    let mut last_change = Instant::now();
+    let mut paths = Vec::new();
+
+    loop {
+        let batch = drain_queue();
+        if batch.is_empty() {
+            if last_change.elapsed() >= quiet {
+                break;
+            }
+        } else {
+            paths.extend(batch);
+            last_change = Instant::now();
+        }
+        if start.elapsed() >= max_wait {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+
+    paths
+}
+
+/// 收走队列里所有文件（读一个删一个）
+fn drain_queue() -> Vec<PathBuf> {
+    let dir = queue_dir();
+    let mut paths = Vec::new();
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return paths;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.extension().map(|ext| ext == "txt").unwrap_or(false) {
+            continue;
+        }
+        // 上次崩溃留下的老队列文件不参与本次打印，免得突然打出不相干的东西
+        let stale = entry
+            .metadata()
+            .ok()
+            .and_then(|meta| meta.modified().ok())
+            .and_then(|time| time.elapsed().ok())
+            .map(|age| age > QUEUE_STALE)
+            .unwrap_or(false);
+
+        if !stale {
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                for line in text.lines() {
+                    let line = line.trim();
+                    if line.is_empty() {
+                        continue;
+                    }
+                    let candidate = PathBuf::from(line);
+                    if candidate.is_file() {
+                        paths.push(candidate);
+                    }
+                }
+            }
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+    paths
+}
+
+/// 「汇总者」身份：靠命名互斥量保证同一时刻只有一个打印窗口。
+///
+/// 互斥量随进程结束自动释放，不会像锁文件那样在崩溃后留下死锁。
+struct Collector {
+    #[cfg(windows)]
+    handle: windows_sys::Win32::Foundation::HANDLE,
+}
+
+impl Collector {
+    #[cfg(windows)]
+    fn acquire() -> Option<Self> {
+        use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
+        use windows_sys::Win32::System::Threading::CreateMutexW;
+
+        let name: Vec<u16> = "Local\\XiuduBatchPrint\0".encode_utf16().collect();
+        let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+        if handle.is_null() {
+            // 拿不到互斥量时直接用本进程的文件，别把打印功能搞没了
+            return Some(Self { handle });
+        }
+        if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(handle) };
+            return None;
+        }
+        Some(Self { handle })
+    }
+
+    #[cfg(not(windows))]
+    fn acquire() -> Option<Self> {
+        Some(Self {})
+    }
+}
+
+impl Drop for Collector {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        if !self.handle.is_null() {
+            unsafe {
+                windows_sys::Win32::Foundation::CloseHandle(self.handle);
+            }
+        }
+    }
+}
