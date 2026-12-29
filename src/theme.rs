@@ -142,8 +142,15 @@ pub enum Icon {
     Close,
 }
 
-/// 在 `rect` 内居中绘制图标（矢量绘制）。
+/// 在 `rect` 内居中绘制图标。
+///
+/// 优先用 `assets/icons` 里的 Windows 11 图标素材（见 [`crate::icons`]），
+/// 素材里没有对应图形时（±、箭头、1:1、关闭 X）回落到下面的矢量绘制。
 pub fn draw_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
+    if crate::icons::paint(painter, rect, icon, color) {
+        return;
+    }
+
     let stroke = Stroke::new(1.6, color);
     let c = rect.center();
     let r = (rect.width().min(rect.height()) * 0.5 - 1.0).max(4.0);

@@ -6,6 +6,7 @@
 //! - 本文件：egui 界面与交互（工具栏、目录/搜索侧栏、画布绘制、快捷键）
 
 mod engine;
+mod icons;
 mod prefs;
 mod print;
 mod theme;
@@ -329,6 +330,7 @@ impl ReaderApp {
         let prefs = prefs::Prefs::load();
         theme::apply(&cc.egui_ctx);
         // Windows 11 图标素材（.ico → 纹理），失败时自动回落到矢量图标
+        icons::init(&cc.egui_ctx);
 
         let (engine, error) = match Engine::load() {
             Ok(engine) => (Some(engine), None),
