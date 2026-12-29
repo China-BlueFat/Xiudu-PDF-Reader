@@ -13,6 +13,8 @@ pub struct Prefs {
     pub last_file: Option<PathBuf>,
     pub last_page: usize,
     pub recent: Vec<PathBuf>,
+    /// 侧栏「文件」页签最近浏览的文件夹
+    pub last_folder: Option<PathBuf>,
 }
 
 impl Default for Prefs {
@@ -22,6 +24,7 @@ impl Default for Prefs {
             last_file: None,
             last_page: 0,
             recent: Vec::new(),
+            last_folder: None,
         }
     }
 }
@@ -46,6 +49,9 @@ impl Prefs {
                     prefs.last_file = Some(PathBuf::from(value));
                 }
                 "last_page" => prefs.last_page = value.parse().unwrap_or(0),
+                "last_folder" if !value.is_empty() => {
+                    prefs.last_folder = Some(PathBuf::from(value));
+                }
                 "recent" if !value.is_empty() => {
                     let path = PathBuf::from(value);
                     if !prefs.recent.contains(&path) {
@@ -73,6 +79,9 @@ impl Prefs {
         out.push_str(&format!("last_page\t{}\n", self.last_page));
         if let Some(file) = &self.last_file {
             out.push_str(&format!("last_file\t{}\n", file.display()));
+        }
+        if let Some(folder) = &self.last_folder {
+            out.push_str(&format!("last_folder\t{}\n", folder.display()));
         }
         for item in self.recent.iter().take(MAX_RECENT) {
             out.push_str(&format!("recent\t{}\n", item.display()));

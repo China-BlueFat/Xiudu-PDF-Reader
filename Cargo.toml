@@ -14,12 +14,13 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 pdfium-render = "0.9"
 rfd = "0.18"
 
-# 打印：Windows 上用 PrintDlgW 选打印机，再用 GDI 把每一页贴到打印机 DC 上
+# 打印：Win32 打印子系统里枚举打印机，再用 GDI 把每一页贴到打印机 DC 上
+# （打印页面是本程序自己用 egui 画的，不再调用系统 PrintDlgW 对话框）
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
-    "Win32_UI_Controls_Dialogs",
+    "Win32_Graphics_Printing",
     "Win32_UI_WindowsAndMessaging",
     "Win32_Storage_Xps",
     "Win32_System_Memory",

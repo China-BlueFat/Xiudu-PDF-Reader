@@ -156,6 +156,8 @@ enum ZoomMode {    Manual,
 enum SidebarTab {
     Outline,
     Search,
+    /// 当前文件夹里的 PDF 列表（可多选、右键批量打印）
+    Files,
 }
 
 #[derive(Clone)]
@@ -174,6 +176,7 @@ enum Action {
     FitWidth,
     FitPage,
     ToggleSidebar,
+    ToggleFiles,
     ToggleSearch,
     RunSearch,
     ExportPage,
@@ -187,6 +190,100 @@ struct PageTexture {
     /// 上次请求的渲染像素尺寸，用于判断是否需要重渲（实际纹理可能被引擎等比收缩）
     requested: [i32; 2],
     handle: egui::TextureHandle,
+}
+
+/// 打印页面（自研，不走系统打印对话框）里的页码范围选项
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PrintRangeMode {
+    All,
+    CurrentPage,
+    Custom,
+}
+
+/// 这次打印针对谁：当前打开的文档，还是文件列表里多选的一批文件
+#[derive(Clone, PartialEq, Eq)]
+enum PrintTarget {
+    Document,
+    Batch(Vec<PathBuf>),
+}
+
+/// 自研打印页面的全部状态
+struct PrintDialog {
+    open: bool,
+    target: PrintTarget,
+    /// 打印机名字列表（本机 + 网络），第一次打开对话框时枚举
+    printers: Vec<String>,
+    printer: String,
+    copies: String,
+    range: PrintRangeMode,
+    from: String,
+    to: String,
+    scale: print::Scale,
+    error: Option<String>,
+}
+
+impl Default for PrintDialog {
+    fn default() -> Self {
+        Self {
+            open: false,
+            target: PrintTarget::Document,
+            printers: Vec::new(),
+            printer: String::new(),
+            copies: "1".to_owned(),
+            range: PrintRangeMode::All,
+            from: "1".to_owned(),
+            to: String::new(),
+            scale: print::Scale::FitPage,
+            error: None,
+        }
+    }
+}
+
+/// 侧栏「文件」页签：一个文件夹里的 PDF，支持多选
+#[derive(Default)]
+struct FileBrowser {
+    folder: Option<PathBuf>,
+    entries: Vec<PathBuf>,
+    /// 与 `entries` 等长，标记每行是否被选中
+    selected: Vec<bool>,
+    /// Shift 区间选择的锚点
+    anchor: Option<usize>,
+}
+
+impl FileBrowser {
+    fn load(&mut self, folder: PathBuf) {
+        let mut entries: Vec<PathBuf> = std::fs::read_dir(&folder)
+            .map(|read_dir| {
+                read_dir
+                    .filter_map(|entry| entry.ok())
+                    .map(|entry| entry.path())
+                    .filter(|path| path.is_file() && is_pdf(path))
+                    .collect()
+            })
+            .unwrap_or_default();
+        // 按文件名自然排序，批量打印也照这个顺序走
+        entries.sort_by(|a, b| natural_cmp(&file_label(a), &file_label(b)));
+
+        self.selected = vec![false; entries.len()];
+        self.entries = entries;
+        self.anchor = None;
+        self.folder = Some(folder);
+    }
+}
+
+/// 批量打印任务：每帧推进一个文件，避免一次性卡死界面
+struct BatchPrint {
+    paths: Vec<PathBuf>,
+    printer: String,
+    copies: u16,
+    scale: print::Scale,
+    range: PrintRangeMode,
+    /// 自定义范围的原始输入（实际页码按每个文件自己的页数裁剪）
+    from: usize,
+    to: usize,
+    index: usize,
+    sheets: usize,
+    failures: Vec<String>,
 }
 
 struct ReaderApp {
@@ -219,6 +316,10 @@ struct ReaderApp {
     error: Option<String>,
     pending_copy: Option<String>,
     pending_title: Option<String>,
+
+    print_dialog: PrintDialog,
+    files: FileBrowser,
+    batch: Option<BatchPrint>,
 }
 
 impl ReaderApp {
@@ -227,6 +328,7 @@ impl ReaderApp {
 
         let prefs = prefs::Prefs::load();
         theme::apply(&cc.egui_ctx);
+        // Windows 11 图标素材（.ico → 纹理），失败时自动回落到矢量图标
 
         let (engine, error) = match Engine::load() {
             Ok(engine) => (Some(engine), None),
@@ -259,6 +361,9 @@ impl ReaderApp {
             error,
             pending_copy: None,
             pending_title: None,
+            print_dialog: PrintDialog::default(),
+            files: FileBrowser::default(),
+            batch: None,
         };
 
         // 命令行传入的 PDF 优先，其次恢复上次阅读的文件与页码
@@ -273,6 +378,13 @@ impl ReaderApp {
         } else if let Some(path) = app.prefs.last_file.clone() {
             if path.is_file() {
                 app.open_path(path);
+            }
+        }
+
+        // 恢复上次浏览的 PDF 文件夹（侧栏「文件」页签）
+        if let Some(folder) = app.prefs.last_folder.clone() {
+            if folder.is_dir() {
+                app.files.load(folder);
             }
         }
 
@@ -440,34 +552,365 @@ impl ReaderApp {
         };
     }
 
-    /// 打印：交给系统打印对话框选打印机，再由 GDI 逐页输出
-    fn print_document(&mut self, ctx: &egui::Context) {
-        let outcome = {
-            let Some(doc) = self.doc.as_ref() else {
-                self.status = "先打开一个 PDF 再打印".to_owned();
-                return;
+    /// 打开自研打印页面（不再调系统打印对话框）
+    fn open_print_dialog(&mut self, target: PrintTarget) {
+        let doc_pages = self.page_count();
+        let dialog = &mut self.print_dialog;
+
+        if dialog.printers.is_empty() {
+            dialog.printers = print::printers();
+        }
+        if dialog.printer.is_empty() {
+            dialog.printer = print::default_printer()
+                .or_else(|| dialog.printers.first().cloned())
+                .unwrap_or_default();
+        }
+
+        // 每次打开都回到「全部页」，自定义输入框按当前文档预填
+        dialog.range = PrintRangeMode::All;
+        dialog.from = "1".to_owned();
+        dialog.to = match &target {
+            PrintTarget::Document => doc_pages.max(1).to_string(),
+            // 批量打印时留空 = 每个文件都打到最后一页
+            PrintTarget::Batch(_) => String::new(),
+        };
+        dialog.target = target;
+        dialog.error = None;
+        dialog.open = true;
+    }
+
+    /// 自研打印页面：打印机、份数、页码范围、缩放全在应用内选
+    fn show_print_dialog(&mut self, ctx: &egui::Context) {
+        if !self.print_dialog.open {
+            return;
+        }
+
+        let current_page = self.page + 1;
+        let doc_pages = self.page_count().max(1);
+        let target = self.print_dialog.target.clone();
+        let subtitle = match &target {
+            PrintTarget::Document => self
+                .doc
+                .as_ref()
+                .map(|doc| format!("{} · 共 {} 页", file_label(&doc.path), doc.page_count))
+                .unwrap_or_else(|| "当前文档".to_owned()),
+            PrintTarget::Batch(paths) => {
+                format!("批量打印 {} 个文件 · 按文件名顺序输出", paths.len())
+            }
+        };
+        let batch_mode = matches!(target, PrintTarget::Batch(_));
+
+        let mut print_now = false;
+        let mut cancel = false;
+
+        let modal = egui::Modal::new(egui::Id::new("print-dialog")).show(ctx, |ui| {
+            ui.set_width(440.0);
+            let dialog = &mut self.print_dialog;
+
+            // 固定宽度的左对齐字段名，四行才能对齐成一条线
+            let field_label = |ui: &mut egui::Ui, text: &str| {
+                ui.allocate_ui_with_layout(
+                    vec2(62.0, 26.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.label(egui::RichText::new(text).size(13.0));
+                    },
+                );
             };
-            // 让「正在发送…」先画一帧，再去阻塞地渲染与出片
-            ctx.request_repaint();
-            print::print_document(print::foreground_window(), doc)
+
+            ui.label(egui::RichText::new("打印").size(18.0).strong().color(TEXT));
+            ui.add_space(2.0);
+            ui.label(egui::RichText::new(subtitle).size(12.0).color(TEXT_WEAK));
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(8.0);
+
+            // 打印机
+            ui.horizontal(|ui| {
+                field_label(ui, "打印机");
+                let selected = if dialog.printer.is_empty() {
+                    "（未检测到打印机）".to_owned()
+                } else {
+                    dialog.printer.clone()
+                };
+                egui::ComboBox::from_id_salt("print-printer")
+                    .width(300.0)
+                    .selected_text(truncate(&selected, 32))
+                    .show_ui(ui, |ui| {
+                        if dialog.printers.is_empty() {
+                            ui.weak("未检测到可用打印机");
+                        }
+                        for index in 0..dialog.printers.len() {
+                            let name = dialog.printers[index].clone();
+                            if ui
+                                .selectable_label(dialog.printer == name, &name)
+                                .clicked()
+                            {
+                                dialog.printer = name.clone();
+                            }
+                        }
+                    });
+            });
+
+            // 份数
+            ui.horizontal(|ui| {
+                field_label(ui, "份数");
+                theme::field(ui, 52.0, |ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut dialog.copies)
+                            .frame(egui::Frame::NONE)
+                            .horizontal_align(Align::Center)
+                            .desired_width(52.0),
+                    );
+                });
+                ui.label(
+                    egui::RichText::new("每一份都会完整输出所选页")
+                        .size(11.0)
+                        .color(theme::TEXT_DISABLED),
+                );
+            });
+
+            // 页码范围
+            ui.horizontal(|ui| {
+                field_label(ui, "页面范围");
+                ui.radio_value(&mut dialog.range, PrintRangeMode::All, "全部");
+                if !batch_mode {
+                    ui.radio_value(
+                        &mut dialog.range,
+                        PrintRangeMode::CurrentPage,
+                        format!("当前页（{current_page}）"),
+                    );
+                }
+                ui.radio_value(&mut dialog.range, PrintRangeMode::Custom, "自定义");
+            });
+            if dialog.range == PrintRangeMode::Custom {
+                ui.horizontal(|ui| {
+                    ui.add_space(62.0);
+                    ui.label("第");
+                    theme::field(ui, 46.0, |ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut dialog.from)
+                                .frame(egui::Frame::NONE)
+                                .horizontal_align(Align::Center)
+                                .desired_width(46.0),
+                        );
+                    });
+                    ui.label("页 到 第");
+                    theme::field(ui, 46.0, |ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut dialog.to)
+                                .frame(egui::Frame::NONE)
+                                .horizontal_align(Align::Center)
+                                .desired_width(46.0),
+                        );
+                    });
+                    ui.label("页");
+                    if batch_mode {
+                        ui.label(
+                            egui::RichText::new("留空 = 到最后一页")
+                                .size(11.0)
+                                .color(theme::TEXT_DISABLED),
+                        );
+                    }
+                });
+            }
+
+            // 缩放
+            ui.horizontal(|ui| {
+                field_label(ui, "缩放");
+                ui.radio_value(&mut dialog.scale, print::Scale::FitPage, "适合页面");
+                ui.radio_value(&mut dialog.scale, print::Scale::Actual, "实际大小 1:1");
+            });
+
+            ui.add_space(10.0);
+
+            // 汇总
+            let copies = parse_copies(&dialog.copies);
+            let summary = if batch_mode {
+                let count = match &dialog.target {
+                    PrintTarget::Batch(paths) => paths.len(),
+                    PrintTarget::Document => 0,
+                };
+                format!("将按文件名顺序打印 {count} 个文件，每个 {copies} 份")
+            } else {
+                let (from, to) = resolve_range(
+                    dialog.range,
+                    &dialog.from,
+                    &dialog.to,
+                    current_page,
+                    doc_pages,
+                );
+                let pages = to.saturating_sub(from) + 1;
+                format!("将输出第 {from}-{to} 页 · {pages} 页 × {copies} 份 = {} 张", pages * copies as usize)
+            };
+            ui.label(egui::RichText::new(summary).size(12.0).color(TEXT_WEAK));
+
+            if let Some(message) = &dialog.error {
+                ui.add_space(6.0);
+                ui.colored_label(Color32::from_rgb(0xC4, 0x2B, 0x1C), message);
+            }
+
+            ui.add_space(12.0);
+            ui.separator();
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                // 左起缩进，让「取消 / 打印」贴在右下角（Win11 对话框的习惯位置）
+                let buttons_width = 88.0 + 6.0 + 140.0;
+                ui.add_space((ui.available_width() - buttons_width).max(0.0));
+                let cancel_button = egui::Button::new(egui::RichText::new("取消").size(14.0))
+                    .min_size(vec2(88.0, 34.0))
+                    .corner_radius(egui::CornerRadius::same(6));
+                if ui.add(cancel_button).clicked() {
+                    cancel = true;
+                }
+                if theme::primary_button(ui, "打印").clicked() {
+                    print_now = true;
+                }
+            });
+        });
+
+        if modal.should_close() {
+            cancel = true;
+        }
+        if cancel {
+            self.print_dialog.open = false;
+        }
+        if print_now {
+            self.start_print();
+        }
+    }
+
+    /// 打印页面点了「打印」：校验表单，然后把任务交给单文档打印或批量队列
+    fn start_print(&mut self) {
+        let printer = self.print_dialog.printer.trim().to_owned();
+        let copies = parse_copies(&self.print_dialog.copies);
+        let scale = self.print_dialog.scale;
+        let range_mode = self.print_dialog.range;
+        let range_from = self.print_dialog.from.clone();
+        let range_to = self.print_dialog.to.clone();
+        let target = self.print_dialog.target.clone();
+        let current_page = self.page + 1;
+
+        if printer.is_empty() {
+            self.print_dialog.error =
+                Some("没有可用打印机，请先在 Windows 设置里安装或连接打印机。".to_owned());
+            return;
+        }
+
+        match target {
+            PrintTarget::Document => {
+                let page_count = self.page_count();
+                if page_count == 0 {
+                    self.print_dialog.error = Some("先打开一个 PDF 再打印".to_owned());
+                    return;
+                }
+                let (from, to) =
+                    resolve_range(range_mode, &range_from, &range_to, current_page, page_count);
+                let job = print::PrintJob {
+                    printer: printer.clone(),
+                    copies,
+                    from,
+                    to,
+                    scale,
+                };
+                self.print_dialog.open = false;
+                self.print_dialog.error = None;
+                self.status = format!("正在打印第 {from}-{to} 页 × {copies} 份 → {printer}");
+
+                let outcome = self.doc.as_ref().map(|doc| print::print(doc, &job));
+                match outcome {
+                    Some(Ok(sheets)) => {
+                        self.status = format!("已发送 {sheets} 张 → {printer}");
+                    }
+                    Some(Err(err)) => {
+                        self.status = "打印失败".to_owned();
+                        self.error = Some(format!("{err:#}"));
+                    }
+                    None => {}
+                }
+            }
+            PrintTarget::Batch(paths) => {
+                if paths.is_empty() {
+                    self.print_dialog.error = Some("没有选中任何 PDF".to_owned());
+                    return;
+                }
+                let (from, to) =
+                    resolve_range(range_mode, &range_from, &range_to, current_page, BATCH_PAGE_CAP);
+                let total = paths.len();
+                self.print_dialog.open = false;
+                self.print_dialog.error = None;
+                self.status = format!("批量打印：准备 {total} 个文件 → {printer}");
+                self.batch = Some(BatchPrint {
+                    paths,
+                    printer: printer.clone(),
+                    copies,
+                    scale,
+                    range: range_mode,
+                    from,
+                    to,
+                    index: 0,
+                    sheets: 0,
+                    failures: Vec::new(),
+                });
+            }
+        }
+    }
+
+    /// 批量打印：每帧推进一个文件，按文件名顺序输出，不阻塞界面
+    fn tick_batch(&mut self, ctx: &egui::Context) {
+        let Some(mut batch) = self.batch.take() else {
+            return;
+        };
+
+        if batch.index >= batch.paths.len() {
+            let total = batch.paths.len();
+            let sheets = batch.sheets;
+            let failures = batch.failures;
+            self.status = if failures.is_empty() {
+                format!("批量打印完成：{total} 个文件，共 {sheets} 张 → {}", batch.printer)
+            } else {
+                format!(
+                    "批量打印完成：成功 {}/{} 个文件",
+                    total.saturating_sub(failures.len()),
+                    total
+                )
+            };
+            if !failures.is_empty() {
+                self.error = Some(failures.join("\n"));
+            }
+            return;
+        }
+
+        let path = batch.paths[batch.index].clone();
+        let position = batch.index + 1;
+        let total = batch.paths.len();
+        self.status = format!("批量打印 {position}/{total}：{}", file_label(&path));
+
+        let outcome = match self.engine.as_ref() {
+            None => Err(anyhow!("pdfium 动态库未加载，无法打开文件")),
+            Some(engine) => match engine.open(&path) {
+                Ok(doc) => {
+                    let (from, to) = resolve_batch_range(&batch, doc.page_count);
+                    let job = print::PrintJob {
+                        printer: batch.printer.clone(),
+                        copies: batch.copies,
+                        from,
+                        to,
+                        scale: batch.scale,
+                    };
+                    print::print(&doc, &job)
+                }
+                Err(err) => Err(err),
+            },
         };
 
         match outcome {
-            Ok(print::PrintOutcome::Printed { pages, printer }) => {
-                self.status = if printer.is_empty() {
-                    format!("已发送 {pages} 页到打印机")
-                } else {
-                    format!("已发送 {pages} 页 → {printer}")
-                };
-            }
-            Ok(print::PrintOutcome::Cancelled) => {
-                self.status = "已取消打印".to_owned();
-            }
-            Err(err) => {
-                self.status = "打印失败".to_owned();
-                self.error = Some(format!("{err:#}"));
-            }
+            Ok(sheets) => batch.sheets += sheets,
+            Err(err) => batch.failures.push(format!("{}：{err:#}", file_label(&path))),
         }
+        batch.index += 1;
+        self.batch = Some(batch);
+        ctx.request_repaint();
     }
 
     fn handle(&mut self, action: Action, ctx: &egui::Context) {        match action {
@@ -513,6 +956,14 @@ impl ReaderApp {
             Action::ToggleSidebar => {
                 self.sidebar_open = !self.sidebar_open;
             }
+            Action::ToggleFiles => {
+                if self.sidebar_open && self.sidebar_tab == SidebarTab::Files {
+                    self.sidebar_open = false;
+                } else {
+                    self.sidebar_open = true;
+                    self.sidebar_tab = SidebarTab::Files;
+                }
+            }
             Action::ToggleSearch => {
                 if self.sidebar_open && self.sidebar_tab == SidebarTab::Search {
                     self.sidebar_open = false;
@@ -524,7 +975,7 @@ impl ReaderApp {
             }
             Action::RunSearch => self.run_search(ctx),
             Action::ExportPage => self.export_page(),
-            Action::Print => self.print_document(ctx),
+            Action::Print => self.open_print_dialog(PrintTarget::Document),
             Action::CopyPageText => {
                 if let Some(doc) = self.doc.as_ref() {
                     match doc.page_text(self.page) {
@@ -716,6 +1167,18 @@ impl ReaderApp {
                         }
                     });
 
+                    // 文件列表：在文件夹里多选 PDF，右键批量打印（不依赖已打开的文档）
+                    if theme::icon_toggle(
+                        ui,
+                        Icon::Files,
+                        self.sidebar_open && self.sidebar_tab == SidebarTab::Files,
+                    )
+                    .on_hover_text("PDF 文件夹：多选后右键批量打印")
+                    .clicked()
+                    {
+                        action = Some(Action::ToggleFiles);
+                    }
+
                     // 右侧：搜索框 + 夜间反色
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         // RTL 布局下先加的项贴右边，所以顺序是「反色 | 放大镜 | 输入框」
@@ -762,7 +1225,7 @@ impl ReaderApp {
                         }
 
                         if theme::icon_button(ui, Icon::Print)
-                            .on_hover_text("打印（Ctrl+P，可在对话框里选打印机和页码范围）")
+                            .on_hover_text("打印（Ctrl+P，应用内置打印页面）")
                             .clicked()
                         {
                             action = Some(Action::Print);
@@ -822,6 +1285,16 @@ impl ReaderApp {
         let selected_hit = self.hit_index;
         let mut tab = self.sidebar_tab;
 
+        // 文件页签的数据也先拷出来，闭包里只改这些局部变量
+        let entries = self.files.entries.clone();
+        let folder = self.files.folder.clone();
+        let mut selection = self.files.selected.clone();
+        let mut anchor = self.files.anchor;
+        let mut open_file: Option<PathBuf> = None;
+        let mut batch_paths: Option<Vec<PathBuf>> = None;
+        let mut pick_folder = false;
+        let mut refresh_list = false;
+
         egui::Panel::left(egui::Id::new("sidebar"))
             .default_size(280.0)
             .size_range(200.0..=520.0)
@@ -837,6 +1310,7 @@ impl ReaderApp {
                     for (tab_id, label) in [
                         (SidebarTab::Outline, "目录"),
                         (SidebarTab::Search, "搜索结果"),
+                        (SidebarTab::Files, "文件"),
                     ] {
                         let selected = current == tab_id;
                         let text = egui::RichText::new(label)
@@ -908,10 +1382,180 @@ impl ReaderApp {
                                 });
                         }
                     }
+                    SidebarTab::Files => {
+                        ui.horizontal(|ui| {
+                            let name = folder
+                                .as_ref()
+                                .map(|path| file_label(path))
+                                .unwrap_or_else(|| "未选择文件夹".to_owned());
+                            ui.label(
+                                egui::RichText::new(truncate(&name, 16))
+                                    .size(12.0)
+                                    .color(TEXT_WEAK),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui.small_button("选择文件夹").clicked() {
+                                    pick_folder = true;
+                                }
+                            });
+                        });
+
+                        let picked = selection.iter().filter(|flag| **flag).count();
+                        ui.label(
+                            egui::RichText::new(format!("{} 个 PDF · 已选 {picked} 个", entries.len()))
+                                .size(11.0)
+                                .color(theme::TEXT_DISABLED),
+                        );
+                        ui.add_space(4.0);
+
+                        if entries.is_empty() {
+                            ui.add_space(10.0);
+                            ui.weak("选一个文件夹，这里会按文件名列出其中的 PDF；多选后右键即可批量打印");
+                            return;
+                        }
+
+                        // Ctrl+A 全选（只在文件页签生效）
+                        if ui.input(|input| input.modifiers.command && input.key_pressed(Key::A)) {
+                            for slot in selection.iter_mut() {
+                                *slot = true;
+                            }
+                        }
+
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                for (index, path) in entries.iter().enumerate() {
+                                    let selected = selection.get(index).copied().unwrap_or(false);
+                                    let response =
+                                        ui.selectable_label(selected, truncate(&file_label(path), 34));
+
+                                    if response.clicked() {
+                                        let (ctrl, shift) = ui.input(|input| {
+                                            (input.modifiers.command, input.modifiers.shift)
+                                        });
+                                        if shift {
+                                            // Shift：从锚点到当前行整段选中（Ctrl+Shift 则叠加）
+                                            let origin = anchor.unwrap_or(index);
+                                            let (start, end) = (origin.min(index), origin.max(index));
+                                            if !ctrl {
+                                                for slot in selection.iter_mut() {
+                                                    *slot = false;
+                                                }
+                                            }
+                                            for slot in
+                                                selection.iter_mut().take(end + 1).skip(start)
+                                            {
+                                                *slot = true;
+                                            }
+                                        } else if ctrl {
+                                            // Ctrl：切换单行
+                                            if let Some(slot) = selection.get_mut(index) {
+                                                *slot = !*slot;
+                                            }
+                                            anchor = Some(index);
+                                        } else {
+                                            for slot in selection.iter_mut() {
+                                                *slot = false;
+                                            }
+                                            if let Some(slot) = selection.get_mut(index) {
+                                                *slot = true;
+                                            }
+                                            anchor = Some(index);
+                                        }
+                                    }
+
+                                    if response.double_clicked() {
+                                        open_file = Some(path.clone());
+                                    }
+
+                                    // 右键没选中的行：先把选区换成这一行，菜单里的「所选」才对得上
+                                    if response.secondary_clicked() && !selected {
+                                        for slot in selection.iter_mut() {
+                                            *slot = false;
+                                        }
+                                        if let Some(slot) = selection.get_mut(index) {
+                                            *slot = true;
+                                        }
+                                        anchor = Some(index);
+                                    }
+
+                                    response.context_menu(|ui| {
+                                        if ui.button("打开").clicked() {
+                                            open_file = Some(path.clone());
+                                            ui.close();
+                                        }
+
+                                        let picked = selection.iter().filter(|flag| **flag).count();
+                                        let label = if picked > 1 {
+                                            format!("批量打印所选（{picked} 个 · 按文件名排序）")
+                                        } else {
+                                            "打印（按文件名排序）".to_owned()
+                                        };
+                                        if ui
+                                            .add_enabled(picked > 0, egui::Button::new(label))
+                                            .clicked()
+                                        {
+                                            let mut paths = Vec::new();
+                                            for (slot_index, slot_path) in entries.iter().enumerate()
+                                            {
+                                                if selection
+                                                    .get(slot_index)
+                                                    .copied()
+                                                    .unwrap_or(false)
+                                                {
+                                                    paths.push(slot_path.clone());
+                                                }
+                                            }
+                                            batch_paths = Some(paths);
+                                            ui.close();
+                                        }
+
+                                        ui.separator();
+                                        if ui.button("全选").clicked() {
+                                            for slot in selection.iter_mut() {
+                                                *slot = true;
+                                            }
+                                            ui.close();
+                                        }
+                                        if ui.button("刷新列表").clicked() {
+                                            refresh_list = true;
+                                            ui.close();
+                                        }
+                                        if ui.button("选择文件夹…").clicked() {
+                                            pick_folder = true;
+                                            ui.close();
+                                        }
+                                    });
+                                }
+                            });
+                    }
                 }
             });
 
         self.sidebar_tab = tab;
+        self.files.selected = selection;
+        self.files.anchor = anchor;
+
+        if pick_folder {
+            if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                self.files.load(dir.clone());
+                self.prefs.last_folder = Some(dir);
+                self.prefs.save();
+                self.status = format!("已载入 {} 个 PDF", self.files.entries.len());
+            }
+        }
+        if refresh_list {
+            if let Some(dir) = self.files.folder.clone() {
+                self.files.load(dir);
+            }
+        }
+        if let Some(path) = open_file {
+            self.open_path(path);
+        }
+        if let Some(paths) = batch_paths {
+            self.open_print_dialog(PrintTarget::Batch(paths));
+        }
+
         if close {
             self.sidebar_open = false;
         }
@@ -1279,6 +1923,8 @@ impl eframe::App for ReaderApp {
         }
 
         self.handle_shortcuts(&ctx);
+        // 批量打印：每帧推进一个文件，状态栏同步显示进度
+        self.tick_batch(&ctx);
         self.show_toolbar(ui);
         if self.error.is_some() {
             self.show_error_banner(ui);
@@ -1290,6 +1936,9 @@ impl eframe::App for ReaderApp {
             self.show_canvas(ui);
         });
 
+        // 自研打印页面（模态，压在中央面板之上）
+        self.show_print_dialog(&ctx);
+
         if let Some(title) = self.pending_title.take() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
         }
@@ -1297,6 +1946,111 @@ impl eframe::App for ReaderApp {
 }
 
 // ---------- 工具函数 ----------
+
+/// 批量打印时自定义页码的上限（真正执行时按每个文件自己的页数裁剪）
+const BATCH_PAGE_CAP: usize = 9999;
+
+/// 是不是 PDF（扩展名不区分大小写）
+fn is_pdf(path: &Path) -> bool {
+    path.extension()
+        .map(|ext| ext.to_string_lossy().eq_ignore_ascii_case("pdf"))
+        .unwrap_or(false)
+}
+
+/// 解析份数输入，非法或越界时回到 1
+fn parse_copies(text: &str) -> u16 {
+    text.trim().parse::<u16>().unwrap_or(1).clamp(1, 999)
+}
+
+/// 把界面上的页码范围换算成 1 基的 `(from, to)`，并夹在 `max_page` 内
+fn resolve_range(
+    mode: PrintRangeMode,
+    from_text: &str,
+    to_text: &str,
+    current_page: usize,
+    max_page: usize,
+) -> (usize, usize) {
+    let max_page = max_page.max(1);
+    match mode {
+        PrintRangeMode::All => (1, max_page),
+        PrintRangeMode::CurrentPage => {
+            let page = current_page.clamp(1, max_page);
+            (page, page)
+        }
+        PrintRangeMode::Custom => {
+            let mut from = from_text
+                .trim()
+                .parse::<usize>()
+                .unwrap_or(1)
+                .clamp(1, max_page);
+            // 批量打印时 to 可以留空，表示每个文件都打到最后一页
+            let mut to = match to_text.trim() {
+                "" => max_page,
+                text => text.parse::<usize>().unwrap_or(max_page).clamp(1, max_page),
+            };
+            if to < from {
+                std::mem::swap(&mut from, &mut to);
+            }
+            (from, to)
+        }
+    }
+}
+
+/// 批量打印时按单个文件的实际页数裁剪页码范围
+fn resolve_batch_range(batch: &BatchPrint, page_count: usize) -> (usize, usize) {
+    let page_count = page_count.max(1);
+    match batch.range {
+        // 批量打印没有「当前页」概念，退化成整份文件
+        PrintRangeMode::All | PrintRangeMode::CurrentPage => (1, page_count),
+        PrintRangeMode::Custom => {
+            let from = batch.from.clamp(1, page_count);
+            let to = batch.to.clamp(1, page_count).max(from);
+            (from, to)
+        }
+    }
+}
+
+/// 文件名的自然排序片段：数字段按数值比，"第2章" 会排在 "第10章" 前面
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum SortChunk {
+    Number(u64),
+    Text(String),
+}
+
+fn sort_chunks(text: &str) -> Vec<SortChunk> {
+    let mut chunks = Vec::new();
+    let mut current = String::new();
+    let mut digits = false;
+
+    for ch in text.chars() {
+        let is_digit = ch.is_ascii_digit();
+        if !current.is_empty() && is_digit != digits {
+            chunks.push(if digits {
+                SortChunk::Number(current.parse::<u64>().unwrap_or(u64::MAX))
+            } else {
+                SortChunk::Text(std::mem::take(&mut current))
+            });
+            current.clear();
+        }
+        digits = is_digit;
+        current.push(ch);
+    }
+    if !current.is_empty() {
+        chunks.push(if digits {
+            SortChunk::Number(current.parse::<u64>().unwrap_or(u64::MAX))
+        } else {
+            SortChunk::Text(current)
+        });
+    }
+    chunks
+}
+
+/// 自然排序比较（忽略大小写）
+fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    let left = sort_chunks(&a.to_lowercase());
+    let right = sort_chunks(&b.to_lowercase());
+    left.cmp(&right)
+}
 
 fn file_label(path: &Path) -> String {
     path.file_name()

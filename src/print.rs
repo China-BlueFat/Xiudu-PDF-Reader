@@ -1,47 +1,81 @@
-//! 打印：Windows 下走系统打印对话框 + GDI 逐页输出。
+//! 打印：**自研打印页面**（界面在 `main.rs` 里用 egui 画）+ Win32/GDI 逐页输出。
 //!
-//! 流程：`PrintDlgW` 让用户选打印机（拿到打印机 HDC）→ `StartDocW` 开任务 →
-//! 每页复用现有 pdfium 文档栅格化到打印分辨率 → `StretchDIBits` 贴进可打印区域 → `EndDoc`。
+//! 这里不再调用系统 `PrintDlgW` 打印对话框，打印机由界面里的下拉框给出名字，
+//! `CreateDCW` 直接拿到该打印机的 HDC：
 //!
-//! 这里刻意不开后台线程：`pdfium-render` 的库绑定是进程级单例，
-//! 第二次 `bind_to_library` 会直接报 `PdfiumLibraryBindingsAlreadyInitialized`，
-//! 而 pdfium 的文档句柄也不适合跨线程用。所以打印同步执行，
-//! 系统打印对话框本身是模态窗，渲染期间主界面短暂不刷新是可接受的。
+//! 1. `EnumPrintersW` 枚举本机/网络打印机，`GetDefaultPrinterW` 取默认打印机，供界面下拉框使用；
+//! 2. `CreateDCW(null, 打印机名, null, null)` 取 HDC → `StartDocW` 开任务；
+//! 3. 每份、每页把 pdfium 栅格化到打印分辨率 → `StretchDIBits` 贴进可打印区域 → `EndDoc`。
+//!
+//! 打印是同步执行的：`pdfium-render` 的库绑定是进程级单例，跨线程会直接报
+//! `PdfiumLibraryBindingsAlreadyInitialized`，文档句柄也不适合跨线程，所以批量打印
+//! 由界面「每帧推进一个文件」来消化，而不是开线程。
 
 use anyhow::Result;
 
 use crate::engine::PdfDoc;
 
-/// 打印结果
-pub enum PrintOutcome {
-    /// 用户在打印对话框里点了取消
-    Cancelled,
-    /// 已提交到打印机
-    Printed { pages: usize, printer: String },
+/// 页面缩放方式
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Scale {
+    /// 等比缩放到可打印区域（默认，A4 打 A4 不会裁边）
+    FitPage,
+    /// 按物理尺寸 1:1 输出，超出可打印区域的部分居中裁掉
+    Actual,
 }
 
-/// 取当前前台窗口的句柄，用作打印对话框的 owner。
+/// 一份打印任务：一份文档、一个页码范围、若干份数
+#[derive(Clone, Debug)]
+pub struct PrintJob {
+    pub printer: String,
+    pub copies: u16,
+    /// 起始页，1 开始（含）
+    pub from: usize,
+    /// 结束页，1 开始（含）
+    pub to: usize,
+    pub scale: Scale,
+}
+
+impl PrintJob {
+    /// 这份任务实际会输出的张数（页数 × 份数）
+    #[allow(dead_code)]
+    pub fn sheets(&self) -> usize {
+        let pages = self.to.saturating_sub(self.from) + 1;
+        pages * self.copies.max(1) as usize
+    }
+}
+
+/// 枚举可用打印机（本机 + 已连接的网络打印机），按名称排序
 #[cfg(windows)]
-pub fn foreground_window() -> isize {
-    unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() as isize }
+pub fn printers() -> Vec<String> {
+    platform::printers()
 }
 
 #[cfg(not(windows))]
-pub fn foreground_window() -> isize {
-    0
+pub fn printers() -> Vec<String> {
+    Vec::new()
 }
 
-/// 打印整份文档（页码范围由系统打印对话框决定）。
+/// 默认打印机名
 #[cfg(windows)]
-pub fn print_document(hwnd: isize, doc: &PdfDoc) -> Result<PrintOutcome> {
-    platform::run(hwnd, doc)
+pub fn default_printer() -> Option<String> {
+    platform::default_printer()
 }
 
 #[cfg(not(windows))]
-pub fn print_document(_hwnd: isize, _doc: &PdfDoc) -> Result<PrintOutcome> {
-    Err(anyhow::anyhow!(
-        "打印目前只在 Windows 上实现（系统打印对话框 + GDI 打印管线）。"
-    ))
+pub fn default_printer() -> Option<String> {
+    None
+}
+
+/// 把 `doc` 按 `job` 输出到打印机，返回实际输出的张数
+#[cfg(windows)]
+pub fn print(doc: &PdfDoc, job: &PrintJob) -> Result<usize> {
+    platform::print(doc, job)
+}
+
+#[cfg(not(windows))]
+pub fn print(_doc: &PdfDoc, _job: &PrintJob) -> Result<usize> {
+    Err(anyhow::anyhow!("打印目前只在 Windows 上实现（Win32 打印 + GDI 光栅输出）。"))
 }
 
 #[cfg(windows)]
@@ -49,137 +83,144 @@ mod platform {
     use std::ffi::c_void;
 
     use anyhow::{Result, anyhow};
-    use windows_sys::Win32::Foundation::{GetLastError, GlobalFree, HGLOBAL, HWND};
+    use windows_sys::Win32::Foundation::GetLastError;
     use windows_sys::Win32::Graphics::Gdi::{
-        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DeleteDC, GetDeviceCaps, HALFTONE,
-        HDC, HORZRES, LOGPIXELSX, LOGPIXELSY, SRCCOPY, SetBrushOrgEx, SetStretchBltMode,
-        StretchDIBits, VERTRES,
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateDCW, DIB_RGB_COLORS, DeleteDC, GetDeviceCaps,
+        HALFTONE, HDC, HORZRES, LOGPIXELSX, LOGPIXELSY, SRCCOPY, SetBrushOrgEx,
+        SetStretchBltMode, StretchDIBits, VERTRES,
     };
-    use windows_sys::Win32::Storage::Xps::{
-        AbortDoc, DOCINFOW, EndDoc, EndPage, StartDocW, StartPage,
+    use windows_sys::Win32::Graphics::Printing::{
+        EnumPrintersW, GetDefaultPrinterW, PRINTER_ENUM_CONNECTIONS, PRINTER_ENUM_LOCAL,
+        PRINTER_INFO_4W,
     };
-    use windows_sys::Win32::System::Memory::GlobalLock;
-    use windows_sys::Win32::UI::Controls::Dialogs::{
-        CommDlgExtendedError, PD_NOSELECTION, PD_PAGENUMS, PD_RETURNDC, PRINTDLGW, PrintDlgW,
-    };
+    use windows_sys::Win32::Storage::Xps::{AbortDoc, DOCINFOW, EndDoc, EndPage, StartDocW, StartPage};
 
-    use super::PrintOutcome;
+    use super::{PrintJob, Scale};
     use crate::engine::PdfDoc;
 
-    pub fn run(hwnd: isize, doc: &PdfDoc) -> Result<PrintOutcome> {
-        let page_count = doc.page_count;
-        if page_count == 0 {
-            return Err(anyhow!("这个 PDF 里没有可打印的页面"));
+    /// 本机 + 网络打印机，名称去重排序
+    pub fn printers() -> Vec<String> {
+        let flags = PRINTER_ENUM_LOCAL | PRINTER_ENUM_CONNECTIONS;
+        let mut needed = 0u32;
+        let mut returned = 0u32;
+
+        // 第一次调用只为拿缓冲区大小
+        unsafe {
+            EnumPrintersW(
+                flags,
+                std::ptr::null(),
+                4,
+                std::ptr::null_mut(),
+                0,
+                &mut needed,
+                &mut returned,
+            );
+        }
+        if needed == 0 {
+            return Vec::new();
         }
 
-        let Some(choice) = choose_printer(hwnd, page_count)? else {
-            return Ok(PrintOutcome::Cancelled);
+        let mut buffer = vec![0u8; needed as usize];
+        let ok = unsafe {
+            EnumPrintersW(
+                flags,
+                std::ptr::null(),
+                4,
+                buffer.as_mut_ptr(),
+                needed,
+                &mut needed,
+                &mut returned,
+            )
         };
-        let Choice {
-            hdc,
-            from,
-            to,
-            devmode,
-            devnames,
-        } = choice;
+        if ok == 0 {
+            return Vec::new();
+        }
 
-        let printer = if devmode.is_null() {
-            String::new()
-        } else {
-            device_name(devmode)
+        let mut names = Vec::new();
+        let entries = buffer.as_ptr() as *const PRINTER_INFO_4W;
+        for index in 0..returned as usize {
+            let info = unsafe { &*entries.add(index) };
+            if info.pPrinterName.is_null() {
+                continue;
+            }
+            let name = unsafe { wide_to_string(info.pPrinterName) };
+            if !name.is_empty() {
+                names.push(name);
+            }
+        }
+        names.sort_by_key(|name| name.to_lowercase());
+        names.dedup();
+        names
+    }
+
+    pub fn default_printer() -> Option<String> {
+        let mut size = 0u32;
+        // 第一次调用按设计会失败，只为拿到缓冲区长度
+        unsafe {
+            GetDefaultPrinterW(std::ptr::null_mut(), &mut size);
+        }
+        if size == 0 {
+            return None;
+        }
+        let mut buffer = vec![0u16; size as usize];
+        if unsafe { GetDefaultPrinterW(buffer.as_mut_ptr(), &mut size) } == 0 {
+            return None;
+        }
+        let len = buffer
+            .iter()
+            .position(|&code| code == 0)
+            .unwrap_or(buffer.len());
+        let name = String::from_utf16_lossy(&buffer[..len]);
+        (!name.is_empty()).then_some(name)
+    }
+
+    pub fn print(doc: &PdfDoc, job: &PrintJob) -> Result<usize> {
+        if doc.page_count == 0 {
+            return Err(anyhow!("这个 PDF 里没有可打印的页面"));
+        }
+        let printer = job.printer.trim();
+        if printer.is_empty() {
+            return Err(anyhow!("没有选择打印机"));
+        }
+
+        let from = job.from.clamp(1, doc.page_count);
+        let to = job.to.clamp(from, doc.page_count);
+        let copies = job.copies.max(1);
+
+        let device: Vec<u16> = printer.encode_utf16().chain(std::iter::once(0)).collect();
+        let hdc = unsafe {
+            CreateDCW(
+                std::ptr::null(),
+                device.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+            )
         };
+        if hdc.is_null() {
+            return Err(anyhow!(
+                "打开打印机「{printer}」失败（{}）",
+                last_error()
+            ));
+        }
 
-        let result = print_pages(hdc, doc, from, to);
+        let result = print_pages(hdc, doc, from, to, copies, job.scale);
         unsafe {
             if result.is_err() {
                 AbortDoc(hdc);
             }
             DeleteDC(hdc);
-            if !devmode.is_null() {
-                GlobalFree(devmode);
-            }
-            if !devnames.is_null() {
-                GlobalFree(devnames);
-            }
         }
-
-        result.map(|pages| PrintOutcome::Printed { pages, printer })
+        result
     }
 
-    struct Choice {
+    fn print_pages(
         hdc: HDC,
+        doc: &PdfDoc,
         from: usize,
         to: usize,
-        devmode: HGLOBAL,
-        devnames: HGLOBAL,
-    }
-
-    /// 弹出系统打印对话框。返回 `Ok(None)` 表示用户取消。
-    fn choose_printer(hwnd: isize, page_count: usize) -> Result<Option<Choice>> {
-        let max_page = page_count.min(u16::MAX as usize) as u16;
-        let mut dialog = PRINTDLGW {
-            lStructSize: std::mem::size_of::<PRINTDLGW>() as u32,
-            hwndOwner: hwnd as HWND,
-            hDevMode: std::ptr::null_mut(),
-            hDevNames: std::ptr::null_mut(),
-            hDC: std::ptr::null_mut(),
-            // PD_RETURNDC：返回打印机 DC；PD_NOSELECTION：本程序没有「选中区域」概念
-            Flags: PD_RETURNDC | PD_NOSELECTION,
-            nFromPage: 1,
-            nToPage: max_page,
-            nMinPage: 1,
-            nMaxPage: max_page,
-            nCopies: 1,
-            hInstance: std::ptr::null_mut(),
-            lCustData: 0,
-            lpfnPrintHook: None,
-            lpfnSetupHook: None,
-            lpPrintTemplateName: std::ptr::null(),
-            lpSetupTemplateName: std::ptr::null(),
-            hPrintTemplate: std::ptr::null_mut(),
-            hSetupTemplate: std::ptr::null_mut(),
-        };
-
-        if unsafe { PrintDlgW(&mut dialog) } == 0 {
-            let code = unsafe { CommDlgExtendedError() };
-            unsafe {
-                if !dialog.hDevMode.is_null() {
-                    GlobalFree(dialog.hDevMode);
-                }
-                if !dialog.hDevNames.is_null() {
-                    GlobalFree(dialog.hDevNames);
-                }
-            }
-            // 扩展错误码为 0 表示用户直接点了取消，不算故障
-            return if code == 0 {
-                Ok(None)
-            } else {
-                Err(anyhow!("打印对话框出错（CommDlgExtendedError = {code:#x}）"))
-            };
-        }
-
-        if dialog.hDC.is_null() {
-            return Err(anyhow!("没有拿到打印机的设备上下文（HDC）"));
-        }
-
-        let (from, to) = if dialog.Flags & PD_PAGENUMS != 0 {
-            let from = dialog.nFromPage.max(1).min(max_page) as usize;
-            let to = dialog.nToPage.max(1).min(max_page).max(from as u16) as usize;
-            (from, to)
-        } else {
-            (1, page_count)
-        };
-
-        Ok(Some(Choice {
-            hdc: dialog.hDC,
-            from,
-            to,
-            devmode: dialog.hDevMode,
-            devnames: dialog.hDevNames,
-        }))
-    }
-
-    fn print_pages(hdc: HDC, doc: &PdfDoc, from: usize, to: usize) -> Result<usize> {
+        copies: u16,
+        scale: Scale,
+    ) -> Result<usize> {
         let dpi = [
             unsafe { GetDeviceCaps(hdc, LOGPIXELSX as i32) }.max(72) as f32,
             unsafe { GetDeviceCaps(hdc, LOGPIXELSY as i32) }.max(72) as f32,
@@ -195,7 +236,13 @@ mod platform {
             SetBrushOrgEx(hdc, 0, 0, std::ptr::null_mut());
         }
 
-        let name: Vec<u16> = "绣读打印任务\0".encode_utf16().collect();
+        let title = doc
+            .path
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "PDF".to_owned());
+        // 只写文件名本身：微软「打印到 PDF」会把这个名字当成另存为的默认文件名
+        let name: Vec<u16> = format!("{title}\0").encode_utf16().collect();
         let doc_info = DOCINFOW {
             cbSize: std::mem::size_of::<DOCINFOW>() as i32,
             lpszDocName: name.as_ptr(),
@@ -207,16 +254,19 @@ mod platform {
             return Err(anyhow!("启动打印任务失败（{}）", last_error()));
         }
 
-        let mut printed = 0usize;
-        for index in (from - 1)..to {
-            print_one_page(hdc, doc, index, dpi, area)?;
-            printed += 1;
+        let mut sheets = 0usize;
+        // 份数在驱动层不一定被正确处理，这里干脆自己循环，保证无论什么打印机张数都对
+        for _ in 0..copies {
+            for index in (from - 1)..to {
+                print_one_page(hdc, doc, index, dpi, area, scale)?;
+                sheets += 1;
+            }
         }
 
         if unsafe { EndDoc(hdc) } <= 0 {
             return Err(anyhow!("提交打印任务失败（{}）", last_error()));
         }
-        Ok(printed)
+        Ok(sheets)
     }
 
     fn print_one_page(
@@ -225,15 +275,19 @@ mod platform {
         index: usize,
         dpi: [f32; 2],
         area: [i32; 2],
+        scale: Scale,
     ) -> Result<()> {
         let (page_w, page_h) = doc.page_size(index);
 
-        // 按打印机分辨率换算这一页在纸上的像素尺寸，再等比缩进可打印区域
+        // 按打印机分辨率换算这一页在纸上的像素尺寸；FitPage 再等比缩进可打印区域
         let want_w = page_w / 72.0 * dpi[0];
         let want_h = page_h / 72.0 * dpi[1];
-        let fit = (area[0] as f32 / want_w).min(area[1] as f32 / want_h);
-        let dest_w = (want_w * fit).round().max(1.0) as i32;
-        let dest_h = (want_h * fit).round().max(1.0) as i32;
+        let factor = match scale {
+            Scale::FitPage => (area[0] as f32 / want_w).min(area[1] as f32 / want_h),
+            Scale::Actual => 1.0,
+        };
+        let dest_w = (want_w * factor).round().max(1.0) as i32;
+        let dest_h = (want_h * factor).round().max(1.0) as i32;
 
         let rendered = doc.render(index, [dest_w as f32, dest_h as f32])?;
         let src_w = rendered.width_px as i32;
@@ -257,6 +311,7 @@ mod platform {
             biClrImportant: 0,
         };
 
+        // 居中输出；Actual 模式下超出可打印区域的边会被 GDI 自动裁掉
         let x = (area[0] - dest_w) / 2;
         let y = (area[1] - dest_h) / 2;
 
@@ -293,23 +348,13 @@ mod platform {
         Ok(())
     }
 
-    /// 从 DEVMODE 里取打印机名（`dmDeviceName` 是结构体开头的 32 个 UTF-16 字符）
-    fn device_name(devmode: HGLOBAL) -> String {
-        let pointer = unsafe { GlobalLock(devmode) } as *const u16;
-        if pointer.is_null() {
-            return String::new();
+    /// 读一个以 0 结尾的 UTF-16 字符串
+    unsafe fn wide_to_string(pointer: *const u16) -> String {
+        let mut len = 0usize;
+        while unsafe { *pointer.add(len) } != 0 {
+            len += 1;
         }
-        let mut name = String::new();
-        for index in 0..32 {
-            let code = unsafe { *pointer.add(index) };
-            if code == 0 {
-                break;
-            }
-            if let Some(ch) = char::from_u32(code as u32) {
-                name.push(ch);
-            }
-        }
-        name.trim().to_owned()
+        String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(pointer, len) })
     }
 
     /// pdfium 给的是未预乘 RGBA；打印机要 32 位 BGRA，且页外透明区域应印成白纸。

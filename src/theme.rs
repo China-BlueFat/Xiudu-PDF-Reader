@@ -121,10 +121,12 @@ pub fn apply(ctx: &egui::Context) {
 
 // ---------- 矢量图标 ----------
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Icon {
     Folder,
     Document,
+    /// PDF 文件夹（侧栏文件列表）
+    Files,
     ChevronLeft,
     ChevronRight,
     Minus,
@@ -140,7 +142,7 @@ pub enum Icon {
     Close,
 }
 
-/// 在 `rect` 内居中绘制图标
+/// 在 `rect` 内居中绘制图标（矢量绘制）。
 pub fn draw_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
     let stroke = Stroke::new(1.6, color);
     let c = rect.center();
@@ -181,6 +183,15 @@ pub fn draw_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32
             for i in 0..3 {
                 let y = top + r * (0.55 + i as f32 * 0.5);
                 line(pos2(page.left() + r * 0.35, y), pos2(page.right() - r * 0.35, y));
+            }
+        }
+        Icon::Files => {
+            // 兜底：窗口边框 + 三行文件名
+            let frame = Rect::from_min_max(pos2(l, top), pos2(right, bottom));
+            painter.rect_stroke(frame, CornerRadius::same(2), stroke, StrokeKind::Inside);
+            for i in 0..3 {
+                let y = c.y + (i as f32 - 1.0) * r * 0.5;
+                line(pos2(l + r * 0.35, y), pos2(right - r * 0.3, y));
             }
         }
         Icon::ChevronLeft => {
