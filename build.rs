@@ -42,12 +42,12 @@ BEGIN
   BEGIN
     BLOCK "080404b0"
     BEGIN
-      VALUE "CompanyName", "绣读"
-      VALUE "FileDescription", "绣读 — 轻量 PDF 阅读器"
+      VALUE "CompanyName", "咻DO"
+      VALUE "FileDescription", "咻DO — 轻量 PDF 阅读器"
       VALUE "FileVersion", "{version}"
       VALUE "InternalName", "rust-pdf-reader"
       VALUE "OriginalFilename", "rust-pdf-reader.exe"
-      VALUE "ProductName", "绣读"
+      VALUE "ProductName", "咻DO"
       VALUE "ProductVersion", "{version}"
     END
   END

@@ -27,7 +27,7 @@ use crate::printform::{FormAction, FormScope, PrintForm};
 use crate::theme::{self, TEXT, TEXT_WEAK};
 
 /// 窗口标题
-const WINDOW_TITLE: &str = "打印 — 绣读";
+const WINDOW_TITLE: &str = "打印 — 咻DO";
 /// 窗口宽度
 const WINDOW_WIDTH: f32 = 560.0;
 /// 开窗口前先等这么久没新文件，抓「同一批几乎同时触发」的其他进程
@@ -107,11 +107,11 @@ fn normalize(paths: &mut Vec<PathBuf>) {
 
 /// 窗口高度跟着文件数走，单文件时不留下大块空白
 fn window_height(count: usize) -> f32 {
-    // 表单本体（打印机/份数/范围/方向/缩放/汇总/按钮）约 406
-    const FORM: f32 = 406.0;
+    // 表单本体（打印机/份数/范围/方向/缩放/按钮）+ 标题栏
+    const FORM: f32 = 378.0;
     if count > 1 {
-        // 加上「列表标题 + 边框留白 + 每行 20」（7 行以上改成内部滚动）
-        FORM + 30.0 + (count.min(7) as f32) * 20.0 + 10.0
+        // 每行 22px，最多露 6 行，再多就在列表内部滚动
+        FORM + 14.0 + (count.min(6) as f32) * 22.0
     } else {
         FORM
     }
@@ -162,24 +162,17 @@ impl PrintWindow {
         }
     }
 
-    fn subtitle(&self) -> String {
-        let count = self.paths.len();
-        if count > 1 {
-            format!("打印 {count} 个文件 · 按文件名顺序输出")
-        } else {
-            self.paths
-                .first()
-                .map(|path| crate::file_label(path))
-                .unwrap_or_else(|| "没有文件".to_owned())
+    /// 副标题只用来标出「要打哪个文件」；多文件时列表已经说明了，就不再写提示
+    fn subtitle(&self) -> Option<String> {
+        if self.paths.len() > 1 {
+            return None;
         }
+        self.paths.first().map(|path| crate::file_label(path))
     }
 
     fn scope(&self) -> FormScope {
         FormScope {
             batch: self.paths.len() > 1,
-            file_count: self.paths.len(),
-            current_page: 1,
-            doc_pages: 1,
         }
     }
 
@@ -301,8 +294,10 @@ impl PrintWindow {
             )
             .show(ui, |ui| {
                 ui.label(egui::RichText::new("打印").size(18.0).strong().color(TEXT));
-                ui.add_space(2.0);
-                ui.label(egui::RichText::new(subtitle).size(12.0).color(TEXT_WEAK));
+                if let Some(text) = subtitle {
+                    ui.add_space(2.0);
+                    ui.label(egui::RichText::new(text).size(12.0).color(TEXT_WEAK));
+                }
             });
     }
 
@@ -310,12 +305,6 @@ impl PrintWindow {
         if self.paths.len() <= 1 {
             return;
         }
-        ui.label(
-            egui::RichText::new(format!("按文件名排序，共 {} 个", self.paths.len()))
-                .size(11.0)
-                .color(theme::TEXT_DISABLED),
-        );
-        ui.add_space(3.0);
         egui::Frame::NONE
             .fill(theme::FIELD_BG)
             .stroke(egui::Stroke::new(1.0, theme::DIVIDER))
@@ -323,7 +312,7 @@ impl PrintWindow {
             .inner_margin(Margin::symmetric(8, 6))
             .show(ui, |ui| {
                 egui::ScrollArea::vertical()
-                    .max_height(140.0)
+                    .max_height(6.0 * 22.0)
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
                         for (index, path) in self.paths.iter().enumerate() {
@@ -342,7 +331,7 @@ impl PrintWindow {
                         }
                     });
             });
-        ui.add_space(8.0);
+        ui.add_space(10.0);
     }
 }
 
@@ -375,12 +364,6 @@ impl eframe::App for PrintWindow {
                             .size(14.0)
                             .color(TEXT),
                         );
-                        ui.add_space(4.0);
-                        ui.label(
-                            egui::RichText::new("打印完成后这个窗口会自动关闭")
-                                .size(12.0)
-                                .color(TEXT_WEAK),
-                        );
                     } else {
                         ui.label(
                             egui::RichText::new(format!(
@@ -408,8 +391,7 @@ impl eframe::App for PrintWindow {
                     ui.add_space(12.0);
                     ui.separator();
                     ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        ui.add_space((ui.available_width() - 100.0).max(0.0));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let button = egui::Button::new(egui::RichText::new("关闭").size(14.0))
                             .min_size(vec2(100.0, 34.0))
                             .corner_radius(egui::CornerRadius::same(6));

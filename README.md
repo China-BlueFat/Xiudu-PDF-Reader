@@ -1,4 +1,6 @@
-# 绣读 · Rust PDF 阅读器
+# 咻DO · Rust PDF 阅读器
+
+> 咻的一下就好了。
 
 一个用 **Rust** 写的桌面 PDF 阅读器：`eframe / egui` 负责界面，`pdfium`（Chromium 的 PDF 引擎）负责渲染与文本解析。不用 Electron，不用 WebView，单个原生可执行文件。界面是 Windows 11 风格的浅色主题，工具栏只用图标（Material Symbols 同套字形，见[图标](#图标)）。
 
@@ -44,9 +46,13 @@
 
 `Ctrl+P` 或工具栏打印机图标，应用自己的打印页面会盖在主窗口上，可换打印机、改份数、只印其中几页、选方向与缩放方式：
 
-![打印产物](docs/print-output.png)
+![打印页面](docs/print-dialog.png)
 
-打印表单全部自绘（不用系统 `PrintDlg`）：打印机是自绘下拉框（白底弹层、选中行浅蓝底带对勾、默认打印机标「默认」），份数是圆角输入框，「页面范围 / 方向 / 缩放」是三段式分段控件。
+打印表单全部自绘（不用系统 `PrintDlg`），而且**不放任何说明文字**：打印机是自绘下拉框（白底弹层、选中行浅蓝底带对勾、默认打印机标「默认」），份数是圆角输入框，「页面范围 / 方向 / 缩放」是三段式分段控件（选中项**纯白底 + 细边框 + 蓝字**），取消 / 打印靠右下角。
+
+输出效果：
+
+![打印产物](docs/print-output.png)
 
 **方向**走驱动层 `DEVMODE`：`OpenPrinterW` + `DocumentPropertiesW` 取默认 `DEVMODEW`，置 `dmFields |= DM_ORIENTATION` 后把 `dmOrientation` 改成横向，再连同 `CreateDCW` 一起交给驱动，所以纸上是真的横向排版（不是把竖版页面硬塞进横纸）。取不到 `DEVMODE` 时退化成纯 `CreateDCW`，并把页面位图顺时针旋转 90° 兜底。「自动」按第一张要打的页判定：宽大于高就横向，正方形保持纵向。
 
@@ -64,7 +70,7 @@
 
 2. 在资源管理器里选中若干个 PDF（`Ctrl` 点选、框选、`Ctrl+A` 都行），右键 →「打印」。
 
-3. 弹出一个 **560px 宽的独立小窗口**（标题「打印 — 绣读」）：只列文件名（按自然序编号）、打印设置和「取消 / 打印」按钮，不会打开阅读器，也不会渲染任何 PDF 页面。点「打印」后逐个文件输出，全部完成后自动关窗；有失败文件则列出错误并留一个「关闭」按钮。
+3. 弹出一个 **560px 宽的独立小窗口**（标题「打印 — 咻DO」）：只有文件名列表、打印设置和「取消 / 打印」按钮，不会打开阅读器，也不会渲染任何 PDF 页面。点「打印」后逐个文件输出，全部完成后自动关窗；有失败文件则列出错误并留一个「关闭」按钮。
 
 ![批量打印窗口](docs/batch-print.png)
 
@@ -187,7 +193,7 @@ src/
   appicon.rs   应用图标（256px PNG）→ 窗口图标，主窗口与打印窗口共用
   engine.rs    pdfium 封装：库加载、文档打开、页面栅格化、文本与书签、搜索命中矩形
   print.rs     打印：Win32/GDI 逐页输出 + DEVMODE 方向、缩放策略（其他平台返回不支持）
-  printform.rs 打印表单：自绘打印机下拉、份数、范围、方向、缩放、汇总文案与按钮
+  printform.rs 打印表单：自绘打印机下拉、份数、范围、方向、缩放与按钮（无说明文字，纯表单）
   printwin.rs  独立打印窗口（--print）：队列汇总、互斥量、逐文件输出、自动关窗
   shell.rs     资源管理器右键动词的注册/卸载/查询（HKCU 静态动词）
   prefs.rs     偏好持久化（%APPDATA%\rust-pdf-reader\prefs.txt，key<TAB>value）
@@ -217,9 +223,10 @@ pdfium/        运行时动态库
 - **夜间反色**：对渲染出的 RGBA 做 255−通道 反相（保留 alpha），比叠一层滤镜更干净，也不影响搜索高亮层；只作用于页面与画布，界面本身是固定的浅色。
 - **图标与主题**：`src/icons.rs` 把 `assets/icons/*.png` 用 `include_bytes!` 内嵌，`image` 解码后 Lanczos3 缩到 64px 存成 egui 纹理；绘制时 `painter.image(..., color)` 直接给白色字形染色，所以黑、强调蓝、禁用灰共用同一张素材，不必为每个状态各存一份。`theme.rs` 的 `draw_icon` 取不到纹理时回落 `Painter` 矢量路径（目前只剩「1:1」）。图标按钮统一 30×30、6px 圆角，悬停/按下/选中三态分别用浅灰底、深一点的灰底、`#E6F1FB` 底 + `#0067C0` 图标。全局样式通过 `ctx.set_theme(ThemePreference::Light)` + `ctx.set_style_of(Theme::Light, ...)` 强制浅色（egui 0.35 起 `Context` 没有 `set_style`）。
 - **中文字体**：启动时加载系统 `msyh.ttc`（微软雅黑）作为 egui 默认字体，避免中文显示为方框。
+- **指针形状**：画布不接管指针形状——鼠标停在页面上时用系统默认箭头（不变成抓取手型），只有按钮才变手型；拖动平移照旧可用。
 - **打印**（`src/print.rs`，`windows-sys`）：不调 `PrintDlgW`，打印机由界面下拉框给出名字——`EnumPrintersW`（本机+网络，`PRINTER_INFO_4W`）列打印机、`GetDefaultPrinterW` 取默认值；`CreateDCW(null, 名字, …)` 直接拿该打印机的 `HDC`，`GetDeviceCaps` 取 `LOGPIXELSX/Y` 与可打印区 `HORZRES/VERTRES`，每页按纸张 DPI 算目标像素、等比缩放（「适合页面」，或「实际大小 1:1」）后居中，`pdfium` 渲染出的未预乘 RGBA 先合成到白底、转 BGRA 的 `BITMAPINFOHEADER`（`biHeight` 取负表示自上而下），再用 `StretchDIBits`（`HALFTONE`）贴进纸张，`StartPage/EndPage` 逐页提交，`EndDoc` 交给打印队列；份数不依赖驱动的排序功能，自己循环输出保证张数。`DOCINFO` 只写文件主名，避免「打印到 PDF」的默认文件名带应用后缀。
-- **共用打印表单**（`src/printform.rs`）：`PrintForm` 管打印机枚举、份数、范围（全部 / 当前页 / 自定义）与缩放，`FormScope` 描述这次是单份还是批量（决定「当前页」是否可选、汇总文案怎么写），`ui()` 返回 `FormAction::{None,Cancel,Print}`。阅读器的 `egui::Modal` 与独立窗口都调它，避免维护两套打印页。
-- **批量打印窗口**（`src/printwin.rs`）：`launch()` 处理 `--print`，只创建一个 560 宽的 viewport，不构造 `ReaderApp`、不加载 PDF 页面；窗口里只有文件名列表 + 表单。点「打印」后 `tick()` 每帧推进一个文件（pdfium 是进程级单例，文档句柄不能跨线程，所以串行），完成后汇总「已发送 N 张」，无失败则 1.4s 后自动退出。
+- **共用打印表单**（`src/printform.rs`）：`PrintForm` 管打印机枚举、份数、范围（全部 / 当前页 / 自定义）、方向与缩放，`FormScope` 只描述这次是单份还是批量（批量模式下没有「当前页」）；表单里不放任何说明文字，选中项一律纯白底 + 细边框 + 蓝字，`取消 / 打印` 用从右往左的布局贴右下角（不靠算 remaining 宽度，窄窗口也不会被切）。`ui()` 返回 `FormAction::{None,Cancel,Print}`，阅读器的 `egui::Modal` 与独立窗口都调它，避免维护两套打印页。
+- **批量打印窗口**（`src/printwin.rs`）：`launch()` 处理 `--print`，只创建一个 560 宽的 viewport，不构造 `ReaderApp`、不加载 PDF 页面；窗口里只有文件名列表 + 表单（多文件时列表最多露 6 行，超出内部滚动；窗口高度按行数算，单文件不留空白）。点「打印」后 `tick()` 每帧推进一个文件（pdfium 是进程级单例，文档句柄不能跨线程，所以串行），完成后汇总「已发送 N 张」，无失败则 1.4s 后自动退出。
 - **右键菜单**（`src/shell.rs`）：`RegCreateKeyExW` / `RegSetValueExW` 写 `HKCU\Software\Classes\SystemFileAssociations\.pdf\shell\XiuduBatchPrint`，默认值即菜单文字（「打印」），`MultiSelectModel=Player` 声明支持多选，`command` 为 `"<exe>" --print "%1"`。静态动词足以覆盖「多选 PDF 右键打印」，不需要写 `IShellExtInit` / `IContextMenu` 那套 COM 外壳扩展，也不用管理员权限。
 - **打印方向与缩放**（`src/print.rs`）：`Scale{FitPage,Actual,Custom}` + `Orientation{Auto,Portrait,Landscape}`。横向靠 `DEVMODE` 下发到驱动（`DocumentPropertiesW` 取默认 → 改 `dmOrientation` → `CreateDCW` 第 4 参传入），拿不到时退回 `CreateDCW` 并在内存里把 RGBA 顺时针转 90°。缩放按可打印区 `HORZRES/VERTRES` 与页面尺寸算比例，居中贴图，超出部分由 GDI 裁边。
 - **应用图标**：`tools/make_icon.ps1` 用 `System.Drawing` 把源图缩成 9 个尺寸写进 `assets/app.ico`（≤64 用 32 位 DIB 条目、≥128 用 PNG 压缩条目），`build.rs` 找 Windows SDK 里最新的 `x64\rc.exe` 编译 `$OUT_DIR/app.rc`（`1 ICON` + 中文 VERSIONINFO，必须写成 **UTF-16LE + BOM**，否则 rc 会按字节数错位报 `RC2133`），再用 `cargo:rustc-link-arg` 链接进 exe；运行时窗口图标由 `src/appicon.rs` 从 `assets/app-icon.png` 解出 `IconData` 挂到 `ViewportBuilder::with_icon`。

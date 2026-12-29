@@ -1,4 +1,4 @@
-//! 绣读 · 一个用 Rust 写的桌面 PDF 阅读器
+//! 咻DO · 一个用 Rust 写的桌面 PDF 阅读器（咻的一下就好了）
 //!
 //! 分工：
 //! - `engine`：pdfium 绑定，负责栅格化、文本检索、书签
@@ -27,7 +27,7 @@ use eframe::egui::{
 use engine::{Engine, PdfDoc, SearchHit};
 use theme::{Icon, TEXT, TEXT_WEAK};
 
-const APP_TITLE: &str = "绣读 · Rust PDF 阅读器";
+const APP_TITLE: &str = "咻DO · PDF 阅读器";
 const MIN_ZOOM: f32 = 0.2;
 const MAX_ZOOM: f32 = 8.0;
 /// 滚轮累积超过该阈值才翻页，避免触控板轻微滑动就跳页
@@ -521,19 +521,12 @@ impl ReaderApp {
             return;
         }
 
-        let current_page = self.page + 1;
-        let doc_pages = self.page_count().max(1);
         let subtitle = self
             .doc
             .as_ref()
-            .map(|doc| format!("{} · 共 {} 页", file_label(&doc.path), doc.page_count))
+            .map(|doc| file_label(&doc.path))
             .unwrap_or_else(|| "当前文档".to_owned());
-        let scope = printform::FormScope {
-            batch: false,
-            file_count: 1,
-            current_page,
-            doc_pages,
-        };
+        let scope = printform::FormScope { batch: false };
 
         let mut action = printform::FormAction::None;
 
@@ -1171,11 +1164,9 @@ impl ReaderApp {
         // 交互：拖动平移 + 滚轮滚动/翻页 + Ctrl+滚轮缩放
         let response = ui.interact(rect, ui.id().with("pdf-canvas"), Sense::click_and_drag());
 
+        // 画布不接管指针形状：悬停在页面上时用系统默认箭头（只有按钮才变手型）
         if response.dragged() {
             self.pan += response.drag_delta();
-            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-        } else if response.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
         }
 
         if response.hovered() {
@@ -1239,14 +1230,14 @@ impl ReaderApp {
 
             ui.add_space(10.0);
             ui.label(
-                egui::RichText::new("绣读")
+                egui::RichText::new("咻DO")
                     .size(28.0)
                     .strong()
                     .color(TEXT),
             );
             ui.add_space(2.0);
             ui.label(
-                egui::RichText::new("Rust + egui + pdfium 打造的轻量 PDF 阅读器")
+                egui::RichText::new("咻的一下就好了 · Rust + egui + pdfium 打造的轻量 PDF 阅读器")
                     .size(13.0)
                     .color(TEXT_WEAK),
             );

@@ -27,17 +27,11 @@ pub enum FormAction {
     Print,
 }
 
-/// 这次打印针对的范围，用来算文案
+/// 这次打印针对的范围：批量模式下没有「当前页」这一说
 #[derive(Clone, Copy)]
 pub struct FormScope {
     /// 是否是多文件批量打印
     pub batch: bool,
-    /// 批量打印的文件个数
-    pub file_count: usize,
-    /// 当前页（1 基，单文档才有意义）
-    pub current_page: usize,
-    /// 当前文档总页数
-    pub doc_pages: usize,
 }
 
 pub struct PrintForm {
@@ -131,38 +125,9 @@ impl PrintForm {
         }
     }
 
-    /// 「适合页面」之外，把缩放翻译成人话，放进汇总文案
-    fn scale_text(&self) -> String {
-        match self.scale {
-            Scale::FitPage => "适合页面".to_owned(),
-            Scale::Actual => "实际大小".to_owned(),
-            Scale::Custom => format!("{}%", self.percent()),
-        }
-    }
-
-    /// 打印前的汇总文案
-    pub fn summary(&self, scope: &FormScope) -> String {
-        let copies = self.copies();
-        let tail = format!("{} · {}", self.orientation.label(), self.scale_text());
-
-        if scope.batch {
-            return format!(
-                "将按文件名顺序打印 {} 个文件，每个 {copies} 份 · {tail}",
-                scope.file_count
-            );
-        }
-        let (from, to) = self.resolve(scope.doc_pages, scope.current_page);
-        let pages = to.saturating_sub(from) + 1;
-        format!(
-            "将输出第 {from}-{to} 页 · {pages} 页 × {copies} 份 = {} 张 · {tail}",
-            pages * copies as usize
-        )
-    }
-
     /// 画表单（不含标题/副标题），返回用户点了哪个按钮
     pub fn ui(&mut self, ui: &mut egui::Ui, scope: &FormScope) -> FormAction {
         let batch_mode = scope.batch;
-        let current_page = scope.current_page;
         let mut action = FormAction::None;
 
         // 固定宽度的左对齐字段名，各行才能对齐成一条线
@@ -193,11 +158,6 @@ impl PrintForm {
                         .desired_width(52.0),
                 );
             });
-            ui.label(
-                egui::RichText::new("每一份都会完整输出所选页")
-                    .size(11.0)
-                    .color(theme::TEXT_DISABLED),
-            );
         });
 
         // 页码范围
@@ -223,18 +183,11 @@ impl PrintForm {
                     &mut self.range,
                 );
             }
-            if !batch_mode && self.range == RangeMode::CurrentPage {
-                ui.label(
-                    egui::RichText::new(format!("第 {current_page} 页"))
-                        .size(11.0)
-                        .color(theme::TEXT_DISABLED),
-                );
-            }
         });
         if self.range == RangeMode::Custom {
             ui.horizontal(|ui| {
                 ui.add_space(62.0);
-                ui.label("第");
+                ui.label(egui::RichText::new("第").size(13.0));
                 theme::field(ui, 46.0, |ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.from)
@@ -243,7 +196,7 @@ impl PrintForm {
                             .desired_width(46.0),
                     );
                 });
-                ui.label("页 到 第");
+                ui.label(egui::RichText::new("页 到 第").size(13.0));
                 theme::field(ui, 46.0, |ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.to)
@@ -252,14 +205,7 @@ impl PrintForm {
                             .desired_width(46.0),
                     );
                 });
-                ui.label("页");
-                if batch_mode {
-                    ui.label(
-                        egui::RichText::new("留空 = 到最后一页")
-                            .size(11.0)
-                            .color(theme::TEXT_DISABLED),
-                    );
-                }
+                ui.label(egui::RichText::new("页").size(13.0));
             });
         }
 
@@ -274,11 +220,6 @@ impl PrintForm {
                     (Orientation::Landscape, "横向"),
                 ],
                 &mut self.orientation,
-            );
-            ui.label(
-                egui::RichText::new("自动 = 跟随页面比例")
-                    .size(11.0)
-                    .color(theme::TEXT_DISABLED),
             );
         });
 
@@ -295,6 +236,7 @@ impl PrintForm {
                 &mut self.scale,
             );
             if self.scale == Scale::Custom {
+                ui.add_space(4.0);
                 theme::field(ui, 52.0, |ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.percent)
@@ -303,41 +245,29 @@ impl PrintForm {
                             .desired_width(52.0),
                     );
                 });
-                ui.label(
-                    egui::RichText::new("%")
-                        .size(12.0)
-                        .color(TEXT_WEAK),
-                );
+                ui.label(egui::RichText::new("%").size(12.0).color(TEXT_WEAK));
             }
         });
 
-        ui.add_space(10.0);
-        ui.label(
-            egui::RichText::new(self.summary(scope))
-                .size(12.0)
-                .color(TEXT_WEAK),
-        );
-
         if let Some(message) = &self.error {
-            ui.add_space(6.0);
+            ui.add_space(4.0);
             ui.colored_label(Color32::from_rgb(0xC4, 0x2B, 0x1C), message);
         }
 
-        ui.add_space(12.0);
+        ui.add_space(10.0);
         ui.separator();
         ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            // 左起缩进，让「取消 / 打印」贴在右下角（Win11 对话框的习惯位置）
-            let buttons_width = 88.0 + 6.0 + 140.0;
-            ui.add_space((ui.available_width() - buttons_width).max(0.0));
+        // 右对齐的「取消 / 打印」：用从右往左的布局，不再靠算 remaining 宽度，窄窗口也不会被切
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if theme::primary_button(ui, "打印").clicked() {
+                action = FormAction::Print;
+            }
+            ui.add_space(2.0);
             let cancel_button = egui::Button::new(egui::RichText::new("取消").size(14.0))
                 .min_size(vec2(88.0, 34.0))
                 .corner_radius(CornerRadius::same(6));
             if ui.add(cancel_button).clicked() {
                 action = FormAction::Cancel;
-            }
-            if theme::primary_button(ui, "打印").clicked() {
-                action = FormAction::Print;
             }
         });
 
@@ -509,7 +439,7 @@ pub fn title(ui: &mut egui::Ui, subtitle: &str) {
     ui.add_space(8.0);
 }
 
-/// 分段控件：一排圆角小按钮，选中项浅蓝底 + 蓝字
+/// 分段控件：浅灰轨道里一排小按钮，选中项**纯白底** + 细边框 + 蓝字
 fn segmented<T: Copy + PartialEq>(ui: &mut egui::Ui, options: &[(T, &str)], current: &mut T) {
     egui::Frame::NONE
         .fill(FIELD_BG)
@@ -528,10 +458,11 @@ fn segmented<T: Copy + PartialEq>(ui: &mut egui::Ui, options: &[(T, &str)], curr
                     let button = egui::Button::new(text)
                         .min_size(vec2(78.0, 24.0))
                         .corner_radius(CornerRadius::same(5))
-                        .fill(if selected {
-                            ACCENT_SOFT
+                        .fill(if selected { Color32::WHITE } else { Color32::TRANSPARENT })
+                        .stroke(if selected {
+                            Stroke::new(1.0, Color32::from_rgb(0xDA, 0xDA, 0xDA))
                         } else {
-                            Color32::TRANSPARENT
+                            Stroke::NONE
                         });
                     if ui.add(button).clicked() && !selected {
                         *current = *value;

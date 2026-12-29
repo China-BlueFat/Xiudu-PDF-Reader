@@ -43,6 +43,8 @@ pub enum Orientation {
 }
 
 impl Orientation {
+    /// 方向在表单上显示的名字
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
             Orientation::Auto => "自动",
