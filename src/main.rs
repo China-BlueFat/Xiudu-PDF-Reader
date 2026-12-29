@@ -5,6 +5,7 @@
 //! - `prefs`：偏好持久化（上次文件、页码、主题、最近打开）
 //! - 本文件：egui 界面与交互（工具栏、目录/搜索侧栏、画布绘制、快捷键）
 
+mod appicon;
 mod engine;
 mod icons;
 mod prefs;
@@ -57,7 +58,7 @@ fn main() -> eframe::Result {
         return Ok(());
     }
 
-    // 资源管理器右键「批量打印」：只开独立打印窗口，绝不打开阅读器主界面
+    // 资源管理器右键「打印」：只开独立打印窗口，绝不打开阅读器主界面
     if args.get(1).map(String::as_str) == Some("--print") {
         printwin::launch(&args[2..]);
         return Ok(());
@@ -74,7 +75,7 @@ fn main() -> eframe::Result {
                         "注册状态：{}",
                         if shell::is_installed() { "已生效" } else { "未写入" }
                     );
-                    println!("在资源管理器里选中多个 PDF → 右键 → 「批量打印（绣读）」");
+                    println!("在资源管理器里选中多个 PDF → 右键 → 「打印」");
                 }
                 Err(err) => {
                     eprintln!("注册失败：{err:#}");
@@ -97,10 +98,12 @@ fn main() -> eframe::Result {
     }
 
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1240.0, 840.0])
-            .with_min_inner_size([860.0, 560.0])
-            .with_title(APP_TITLE),
+        viewport: appicon::apply(
+            egui::ViewportBuilder::default()
+                .with_inner_size([1240.0, 840.0])
+                .with_min_inner_size([860.0, 560.0])
+                .with_title(APP_TITLE),
+        ),
         ..Default::default()
     };
 
@@ -199,8 +202,6 @@ enum ZoomMode {    Manual,
 enum SidebarTab {
     Outline,
     Search,
-    /// 当前文件夹里的 PDF 列表（可多选、右键批量打印）
-    Files,
 }
 
 #[derive(Clone)]
@@ -219,7 +220,6 @@ enum Action {
     FitWidth,
     FitPage,
     ToggleSidebar,
-    ToggleFiles,
     ToggleSearch,
     RunSearch,
     ExportPage,
@@ -249,38 +249,6 @@ impl Default for PrintDialog {
             open: false,
             form: printform::PrintForm::new(false, 0),
         }
-    }
-}
-
-/// 侧栏「文件」页签：一个文件夹里的 PDF，支持多选
-#[derive(Default)]
-struct FileBrowser {
-    folder: Option<PathBuf>,
-    entries: Vec<PathBuf>,
-    /// 与 `entries` 等长，标记每行是否被选中
-    selected: Vec<bool>,
-    /// Shift 区间选择的锚点
-    anchor: Option<usize>,
-}
-
-impl FileBrowser {
-    fn load(&mut self, folder: PathBuf) {
-        let mut entries: Vec<PathBuf> = std::fs::read_dir(&folder)
-            .map(|read_dir| {
-                read_dir
-                    .filter_map(|entry| entry.ok())
-                    .map(|entry| entry.path())
-                    .filter(|path| path.is_file() && is_pdf(path))
-                    .collect()
-            })
-            .unwrap_or_default();
-        // 按文件名自然排序，批量打印也照这个顺序走
-        entries.sort_by(|a, b| natural_cmp(&file_label(a), &file_label(b)));
-
-        self.selected = vec![false; entries.len()];
-        self.entries = entries;
-        self.anchor = None;
-        self.folder = Some(folder);
     }
 }
 
@@ -316,7 +284,6 @@ struct ReaderApp {
     pending_title: Option<String>,
 
     print_dialog: PrintDialog,
-    files: FileBrowser,
 }
 
 impl ReaderApp {
@@ -360,7 +327,6 @@ impl ReaderApp {
             pending_copy: None,
             pending_title: None,
             print_dialog: PrintDialog::default(),
-            files: FileBrowser::default(),
         };
 
         // 命令行传入的 PDF 优先，其次恢复上次阅读的文件与页码
@@ -375,13 +341,6 @@ impl ReaderApp {
         } else if let Some(path) = app.prefs.last_file.clone() {
             if path.is_file() {
                 app.open_path(path);
-            }
-        }
-
-        // 恢复上次浏览的 PDF 文件夹（侧栏「文件」页签）
-        if let Some(folder) = app.prefs.last_folder.clone() {
-            if folder.is_dir() {
-                app.files.load(folder);
             }
         }
 
@@ -621,6 +580,8 @@ impl ReaderApp {
             from,
             to,
             scale,
+            percent: self.print_dialog.form.percent(),
+            orientation: self.print_dialog.form.orientation,
         };
         self.print_dialog.open = false;
         self.print_dialog.form.error = None;
@@ -682,14 +643,6 @@ impl ReaderApp {
             }
             Action::ToggleSidebar => {
                 self.sidebar_open = !self.sidebar_open;
-            }
-            Action::ToggleFiles => {
-                if self.sidebar_open && self.sidebar_tab == SidebarTab::Files {
-                    self.sidebar_open = false;
-                } else {
-                    self.sidebar_open = true;
-                    self.sidebar_tab = SidebarTab::Files;
-                }
             }
             Action::ToggleSearch => {
                 if self.sidebar_open && self.sidebar_tab == SidebarTab::Search {
@@ -894,18 +847,6 @@ impl ReaderApp {
                         }
                     });
 
-                    // 文件列表：在文件夹里多选 PDF，右键批量打印（不依赖已打开的文档）
-                    if theme::icon_toggle(
-                        ui,
-                        Icon::Files,
-                        self.sidebar_open && self.sidebar_tab == SidebarTab::Files,
-                    )
-                    .on_hover_text("PDF 文件夹：多选后右键批量打印")
-                    .clicked()
-                    {
-                        action = Some(Action::ToggleFiles);
-                    }
-
                     // 右侧：搜索框 + 夜间反色
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         // RTL 布局下先加的项贴右边，所以顺序是「反色 | 放大镜 | 输入框」
@@ -1012,14 +953,6 @@ impl ReaderApp {
         let selected_hit = self.hit_index;
         let mut tab = self.sidebar_tab;
 
-        // 文件页签的数据也先拷出来，闭包里只改这些局部变量
-        let entries = self.files.entries.clone();
-        let folder = self.files.folder.clone();
-        let mut selection = self.files.selected.clone();
-        let mut anchor = self.files.anchor;
-        let mut open_file: Option<PathBuf> = None;
-        let mut pick_folder = false;
-        let mut refresh_list = false;
 
         egui::Panel::left(egui::Id::new("sidebar"))
             .default_size(280.0)
@@ -1036,7 +969,6 @@ impl ReaderApp {
                     for (tab_id, label) in [
                         (SidebarTab::Outline, "目录"),
                         (SidebarTab::Search, "搜索结果"),
-                        (SidebarTab::Files, "文件"),
                     ] {
                         let selected = current == tab_id;
                         let text = egui::RichText::new(label)
@@ -1108,151 +1040,11 @@ impl ReaderApp {
                                 });
                         }
                     }
-                    SidebarTab::Files => {
-                        ui.horizontal(|ui| {
-                            let name = folder
-                                .as_ref()
-                                .map(|path| file_label(path))
-                                .unwrap_or_else(|| "未选择文件夹".to_owned());
-                            ui.label(
-                                egui::RichText::new(truncate(&name, 16))
-                                    .size(12.0)
-                                    .color(TEXT_WEAK),
-                            );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ui.small_button("选择文件夹").clicked() {
-                                    pick_folder = true;
-                                }
-                            });
-                        });
-
-                        let picked = selection.iter().filter(|flag| **flag).count();
-                        ui.label(
-                            egui::RichText::new(format!("{} 个 PDF · 已选 {picked} 个", entries.len()))
-                                .size(11.0)
-                                .color(theme::TEXT_DISABLED),
-                        );
-                        ui.add_space(4.0);
-
-                        if entries.is_empty() {
-                            ui.add_space(10.0);
-                            ui.weak("选一个文件夹，这里会按文件名列出其中的 PDF；多选后右键即可批量打印");
-                            return;
-                        }
-
-                        // Ctrl+A 全选（只在文件页签生效）
-                        if ui.input(|input| input.modifiers.command && input.key_pressed(Key::A)) {
-                            for slot in selection.iter_mut() {
-                                *slot = true;
-                            }
-                        }
-
-                        egui::ScrollArea::vertical()
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                for (index, path) in entries.iter().enumerate() {
-                                    let selected = selection.get(index).copied().unwrap_or(false);
-                                    let response =
-                                        ui.selectable_label(selected, truncate(&file_label(path), 34));
-
-                                    if response.clicked() {
-                                        let (ctrl, shift) = ui.input(|input| {
-                                            (input.modifiers.command, input.modifiers.shift)
-                                        });
-                                        if shift {
-                                            // Shift：从锚点到当前行整段选中（Ctrl+Shift 则叠加）
-                                            let origin = anchor.unwrap_or(index);
-                                            let (start, end) = (origin.min(index), origin.max(index));
-                                            if !ctrl {
-                                                for slot in selection.iter_mut() {
-                                                    *slot = false;
-                                                }
-                                            }
-                                            for slot in
-                                                selection.iter_mut().take(end + 1).skip(start)
-                                            {
-                                                *slot = true;
-                                            }
-                                        } else if ctrl {
-                                            // Ctrl：切换单行
-                                            if let Some(slot) = selection.get_mut(index) {
-                                                *slot = !*slot;
-                                            }
-                                            anchor = Some(index);
-                                        } else {
-                                            for slot in selection.iter_mut() {
-                                                *slot = false;
-                                            }
-                                            if let Some(slot) = selection.get_mut(index) {
-                                                *slot = true;
-                                            }
-                                            anchor = Some(index);
-                                        }
-                                    }
-
-                                    if response.double_clicked() {
-                                        open_file = Some(path.clone());
-                                    }
-
-                                    // 右键没选中的行：先把选区换成这一行，菜单里的「所选」才对得上
-                                    if response.secondary_clicked() && !selected {
-                                        for slot in selection.iter_mut() {
-                                            *slot = false;
-                                        }
-                                        if let Some(slot) = selection.get_mut(index) {
-                                            *slot = true;
-                                        }
-                                        anchor = Some(index);
-                                    }
-
-                                    response.context_menu(|ui| {
-                                        if ui.button("打开").clicked() {
-                                            open_file = Some(path.clone());
-                                            ui.close();
-                                        }
-
-                                        ui.separator();
-                                        if ui.button("全选").clicked() {
-                                            for slot in selection.iter_mut() {
-                                                *slot = true;
-                                            }
-                                            ui.close();
-                                        }
-                                        if ui.button("刷新列表").clicked() {
-                                            refresh_list = true;
-                                            ui.close();
-                                        }
-                                        if ui.button("选择文件夹…").clicked() {
-                                            pick_folder = true;
-                                            ui.close();
-                                        }
-                                    });
-                                }
-                            });
-                    }
                 }
             });
 
         self.sidebar_tab = tab;
-        self.files.selected = selection;
-        self.files.anchor = anchor;
 
-        if pick_folder {
-            if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                self.files.load(dir.clone());
-                self.prefs.last_folder = Some(dir);
-                self.prefs.save();
-                self.status = format!("已载入 {} 个 PDF", self.files.entries.len());
-            }
-        }
-        if refresh_list {
-            if let Some(dir) = self.files.folder.clone() {
-                self.files.load(dir);
-            }
-        }
-        if let Some(path) = open_file {
-            self.open_path(path);
-        }
 
         if close {
             self.sidebar_open = false;

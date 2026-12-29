@@ -9,3 +9,8 @@
 .DS_Store
 Thumbs.db
 /batch-test
+
+# shell-ext：只提交源码与包清单/资源，编译产物和打包用的 exe 副本不入库
+/shell-ext/target
+/shell-ext/dist/*.exe
+/shell-ext/dist/*.dll

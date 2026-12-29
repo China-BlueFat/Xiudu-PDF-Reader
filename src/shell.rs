@@ -1,4 +1,4 @@
-//! 在 Windows 资源管理器里挂上「批量打印」右键菜单。
+//! 在 Windows 资源管理器里挂上「打印」右键菜单。
 //!
 //! 用的是**静态动词**（`HKCU\Software\Classes\SystemFileAssociations\.pdf\shell\…`）：
 //! 不需要写 COM 扩展、不用管理员权限、改完立即生效（必要时重启 explorer 刷菜单缓存）。
@@ -12,7 +12,7 @@
 /// 动词的注册表位置（HKCU 下，对当前用户生效）
 const VERB_KEY: &str = "Software\\Classes\\SystemFileAssociations\\.pdf\\shell\\XiuduBatchPrint";
 /// 右键菜单里显示的名字
-pub const MENU_LABEL: &str = "批量打印（绣读）";
+pub const MENU_LABEL: &str = "打印";
 
 /// 注册（覆盖写）右键菜单，返回写进去的命令行
 pub fn install() -> anyhow::Result<String> {

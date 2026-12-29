@@ -16,8 +16,8 @@
 | 全文搜索 | 跨页检索（单次上限 300 条），结果列表点击跳转，当前页命中处黄色高亮 |
 | 夜间反色 | 一键把页面内容反相成黑底白字，画布背景同步变暗（界面始终保持浅色） |
 | 导出 | 工具栏下载图标或 `Ctrl+E`，把当前页导出为 PNG（按页面尺寸 2 倍像素渲染，约 144 DPI） |
-| 打印 | 工具栏打印机图标或 `Ctrl+P`：应用自己的打印页面（不调系统打印对话框）选打印机、份数、页码范围与缩放，再逐页光栅化后走 GDI 打印管线输出 |
-| 批量打印 | **在 Windows 资源管理器里**多选 PDF → 右键「批量打印（绣读）」→ 弹出独立的打印窗口，按文件名自然排序逐个输出；不打开阅读器主窗口，也不预览 PDF 内容 |
+| 打印 | 工具栏打印机图标或 `Ctrl+P`：应用自己的打印页面（不调系统打印对话框）选打印机、份数、页码范围、**方向（自动 / 纵向 / 横向）**与**缩放（适合页面 / 实际大小 / 自定义百分比）**，再逐页光栅化后走 GDI 打印管线输出 |
+| 批量打印 | **在 Windows 资源管理器里**多选 PDF → 右键「打印」→ 弹出独立的打印窗口，按文件名自然排序逐个输出；不打开阅读器主窗口，也不预览 PDF 内容 |
 | 复制文字 | `Ctrl+C` 或右键画布，复制当前页全部文本 |
 | 记忆 | 记住上次打开的文件、页码与反色设置 |
 | 命令行自检 | `--render` 无界面渲染单页为 PNG；`--info` 打印页数、页面尺寸、书签与搜索命中 |
@@ -42,9 +42,15 @@
 
 ### 单份打印（阅读器内）
 
-`Ctrl+P` 或工具栏打印机图标，应用自己的打印页面会盖在主窗口上，可换打印机、改份数、只印其中几页、选缩放方式：
+`Ctrl+P` 或工具栏打印机图标，应用自己的打印页面会盖在主窗口上，可换打印机、改份数、只印其中几页、选方向与缩放方式：
 
 ![打印产物](docs/print-output.png)
+
+打印表单全部自绘（不用系统 `PrintDlg`）：打印机是自绘下拉框（白底弹层、选中行浅蓝底带对勾、默认打印机标「默认」），份数是圆角输入框，「页面范围 / 方向 / 缩放」是三段式分段控件。
+
+**方向**走驱动层 `DEVMODE`：`OpenPrinterW` + `DocumentPropertiesW` 取默认 `DEVMODEW`，置 `dmFields |= DM_ORIENTATION` 后把 `dmOrientation` 改成横向，再连同 `CreateDCW` 一起交给驱动，所以纸上是真的横向排版（不是把竖版页面硬塞进横纸）。取不到 `DEVMODE` 时退化成纯 `CreateDCW`，并把页面位图顺时针旋转 90° 兜底。「自动」按第一张要打的页判定：宽大于高就横向，正方形保持纵向。
+
+**缩放**三档：适合页面（`min(可打印区 / 页面)`）、实际大小（1.0）、自定义百分比（10%–400%），超出可打印区的部分按居中等比裁边。
 
 ### 批量打印（资源管理器右键）
 
@@ -56,7 +62,7 @@
 
    卸载用 `--uninstall-shell`。注册后若资源管理器还没刷新菜单，重启一次 `explorer.exe` 或注销重登。
 
-2. 在资源管理器里选中若干个 PDF（`Ctrl` 点选、框选、`Ctrl+A` 都行），右键 →「批量打印（绣读）」。
+2. 在资源管理器里选中若干个 PDF（`Ctrl` 点选、框选、`Ctrl+A` 都行），右键 →「打印」。
 
 3. 弹出一个 **560px 宽的独立小窗口**（标题「打印 — 绣读」）：只列文件名（按自然序编号）、打印设置和「取消 / 打印」按钮，不会打开阅读器，也不会渲染任何 PDF 页面。点「打印」后逐个文件输出，全部完成后自动关窗；有失败文件则列出错误并留一个「关闭」按钮。
 
@@ -82,7 +88,7 @@ https://fonts.gstatic.com/s/i/short-term/release/materialsymbolsoutlined/<name>/
 
 （Material Symbols Outlined，Apache 2.0；名字与该收藏里的图标一一对应。）取到的 SVG 用一次性的 `resvg` 小工具把 `<path>` 填成白色，栅格化成 96px 透明底 PNG，放进 `assets/icons/`，`include_bytes!` 内嵌进可执行文件。
 
-现有 15 个字形：`folder`（打开）、`folder_open`（文件页签）、`keyboard_arrow_left/right`（翻页）、`remove`/`add`（缩放 ±）、`fit_screen`（适宽）、`open_in_full`（整页）、`view_list`（目录）、`search`、`contrast`（夜间反色）、`file_download`（导出）、`print`、`close`（关闭侧栏）、`picture_as_pdf`（欢迎页文档图标）。这套源里没有 `1:1` 对应的 `1_1`（404），「实际大小」按钮继续走矢量绘制。
+现有 15 个字形：`folder`（打开）、`folder_open`（闲置，原文件页签用）、`keyboard_arrow_left/right`（翻页）、`remove`/`add`（缩放 ±）、`fit_screen`（适宽）、`open_in_full`（整页）、`view_list`（目录）、`search`、`contrast`（夜间反色）、`file_download`（导出）、`print`、`close`（关闭侧栏）、`picture_as_pdf`（欢迎页文档图标）。这套源里没有 `1:1` 对应的 `1_1`（404），「实际大小」按钮继续走矢量绘制。
 
 ## 构建与运行
 
@@ -125,7 +131,7 @@ cargo --config 'http.proxy="http://127.0.0.1:7890"' build --release
 ### 3. 注册资源管理器右键菜单
 
 ```powershell
-rust-pdf-reader.exe --install-shell     # 安装「批量打印（绣读）」
+rust-pdf-reader.exe --install-shell     # 安装右键「打印」
 rust-pdf-reader.exe --uninstall-shell   # 卸载
 rust-pdf-reader.exe --print a.pdf b.pdf # 直接唤出批量打印窗口（调试用，不注册菜单也能用）
 ```
@@ -134,13 +140,15 @@ rust-pdf-reader.exe --print a.pdf b.pdf # 直接唤出批量打印窗口（调�
 
 ```
 HKCU\Software\Classes\SystemFileAssociations\.pdf\shell\XiuduBatchPrint
-    (默认)          = 批量打印（绣读）
+    (默认)          = 打印
     MultiSelectModel= Player
     Icon            = "<exe 路径>",0
     command\(默认)   = "<exe 路径>" --print "%1"
 ```
 
 `Icon` 用 exe 内嵌图标（`%1` 之外的路径都指回自己的 exe）。
+
+> **Win11 一级菜单**：Windows 11 的新右键菜单只呈现「打包应用（MSIX）声明的动词」，注册表静态动词必然被收进「显示更多选项」。仓库里的 `shell-ext/` 就是一个走这条路的实验：零依赖手写 COM 的 `IExplorerCommand` + 稀疏包清单（`shell-ext/dist/AppxManifest.xml`，`desktop5:ItemType` + `com:SurrogateServer`）。实测 Explorer 能激活并调用它（`GetState`/`GetTitle` 都是 `S_OK`），但**未签名的稀疏包不会被渲染成菜单项**，所以目前仍以注册表动词为准，菜单会落在「显示更多选项」里。要真进一级菜单，需要把 `shell-ext/` 打成**自签名 MSIX 并把证书信任到 `TrustedPeople`**（`makeappx pack` + `signtool sign` + `Add-AppxPackage`），这会往系统里装证书，没有默认执行。
 
 ### 4. 命令行模式
 
@@ -173,21 +181,29 @@ rust-pdf-reader.exe --info  <input.pdf> [关键词]            # 打印页数/�
 
 ```
 src/
-  main.rs      界面与交互：工具栏、画布、侧栏（目录/搜索/文件）、状态栏、单份打印页面、快捷键
+  main.rs      界面与交互：工具栏、画布、侧栏（目录/搜索）、状态栏、单份打印页面、快捷键
   theme.rs     Windows 11 浅色主题：配色、排版、图标按钮、圆角输入框、矢量图标兜底
   icons.rs     内嵌 PNG 图标素材 + 纹理缓存（白字形按需着色）
+  appicon.rs   应用图标（256px PNG）→ 窗口图标，主窗口与打印窗口共用
   engine.rs    pdfium 封装：库加载、文档打开、页面栅格化、文本与书签、搜索命中矩形
-  print.rs     打印：Win32/GDI 逐页输出（其他平台返回不支持）
-  printform.rs 打印表单：打印机/份数/范围/缩放/汇总文案与按钮，阅读器模态与批量窗口共用
+  print.rs     打印：Win32/GDI 逐页输出 + DEVMODE 方向、缩放策略（其他平台返回不支持）
+  printform.rs 打印表单：自绘打印机下拉、份数、范围、方向、缩放、汇总文案与按钮
   printwin.rs  独立打印窗口（--print）：队列汇总、互斥量、逐文件输出、自动关窗
   shell.rs     资源管理器右键动词的注册/卸载/查询（HKCU 静态动词）
   prefs.rs     偏好持久化（%APPDATA%\rust-pdf-reader\prefs.txt，key<TAB>value）
+build.rs       把 assets/app.ico 与中文版本信息编进 exe（调用 Windows SDK 的 rc.exe）
+shell-ext/     实验：Win11 一级菜单用的 IExplorerCommand COM 外壳扩展 + 稀疏包清单
+  src/lib.rs     零依赖手写 COM：IExplorerCommand / IObjectWithSite / IClassFactory
+  dist/          AppxManifest.xml、dll、exe 副本与包资源（Add-AppxPackage -Register 用）
 assets/
   icons/       内嵌的 15 个 Material Symbols 字形（96px 白色 PNG）
+  app.ico      应用图标（16/20/24/32/40/48/64/128/256 多尺寸）
+  app-icon.png 256px 版，运行时窗口图标
 tests/
   sample.pdf   3 页、带 3 级书签的测试文档（tools/make_sample_pdf.py 生成）
 tools/
   make_sample_pdf.py  手工拼装最小 PDF，用于验证书签/翻页/搜索
+  make_icon.ps1       源图 → 多尺寸 app.ico + 256px PNG（纯 System.Drawing，无外部依赖）
 docs/          界面与打印截图
 pdfium/        运行时动态库
 ```
@@ -204,7 +220,10 @@ pdfium/        运行时动态库
 - **打印**（`src/print.rs`，`windows-sys`）：不调 `PrintDlgW`，打印机由界面下拉框给出名字——`EnumPrintersW`（本机+网络，`PRINTER_INFO_4W`）列打印机、`GetDefaultPrinterW` 取默认值；`CreateDCW(null, 名字, …)` 直接拿该打印机的 `HDC`，`GetDeviceCaps` 取 `LOGPIXELSX/Y` 与可打印区 `HORZRES/VERTRES`，每页按纸张 DPI 算目标像素、等比缩放（「适合页面」，或「实际大小 1:1」）后居中，`pdfium` 渲染出的未预乘 RGBA 先合成到白底、转 BGRA 的 `BITMAPINFOHEADER`（`biHeight` 取负表示自上而下），再用 `StretchDIBits`（`HALFTONE`）贴进纸张，`StartPage/EndPage` 逐页提交，`EndDoc` 交给打印队列；份数不依赖驱动的排序功能，自己循环输出保证张数。`DOCINFO` 只写文件主名，避免「打印到 PDF」的默认文件名带应用后缀。
 - **共用打印表单**（`src/printform.rs`）：`PrintForm` 管打印机枚举、份数、范围（全部 / 当前页 / 自定义）与缩放，`FormScope` 描述这次是单份还是批量（决定「当前页」是否可选、汇总文案怎么写），`ui()` 返回 `FormAction::{None,Cancel,Print}`。阅读器的 `egui::Modal` 与独立窗口都调它，避免维护两套打印页。
 - **批量打印窗口**（`src/printwin.rs`）：`launch()` 处理 `--print`，只创建一个 560 宽的 viewport，不构造 `ReaderApp`、不加载 PDF 页面；窗口里只有文件名列表 + 表单。点「打印」后 `tick()` 每帧推进一个文件（pdfium 是进程级单例，文档句柄不能跨线程，所以串行），完成后汇总「已发送 N 张」，无失败则 1.4s 后自动退出。
-- **右键菜单**（`src/shell.rs`）：`RegCreateKeyExW` / `RegSetValueExW` 写 `HKCU\Software\Classes\SystemFileAssociations\.pdf\shell\XiuduBatchPrint`，默认值即菜单文字，`MultiSelectModel=Player` 声明支持多选，`command` 为 `"<exe>" --print "%1"`。静态动词足以覆盖「多选 PDF 右键打印」，不需要写 `IShellExtInit` / `IContextMenu` 那套 COM 外壳扩展，也不用管理员权限。
+- **右键菜单**（`src/shell.rs`）：`RegCreateKeyExW` / `RegSetValueExW` 写 `HKCU\Software\Classes\SystemFileAssociations\.pdf\shell\XiuduBatchPrint`，默认值即菜单文字（「打印」），`MultiSelectModel=Player` 声明支持多选，`command` 为 `"<exe>" --print "%1"`。静态动词足以覆盖「多选 PDF 右键打印」，不需要写 `IShellExtInit` / `IContextMenu` 那套 COM 外壳扩展，也不用管理员权限。
+- **打印方向与缩放**（`src/print.rs`）：`Scale{FitPage,Actual,Custom}` + `Orientation{Auto,Portrait,Landscape}`。横向靠 `DEVMODE` 下发到驱动（`DocumentPropertiesW` 取默认 → 改 `dmOrientation` → `CreateDCW` 第 4 参传入），拿不到时退回 `CreateDCW` 并在内存里把 RGBA 顺时针转 90°。缩放按可打印区 `HORZRES/VERTRES` 与页面尺寸算比例，居中贴图，超出部分由 GDI 裁边。
+- **应用图标**：`tools/make_icon.ps1` 用 `System.Drawing` 把源图缩成 9 个尺寸写进 `assets/app.ico`（≤64 用 32 位 DIB 条目、≥128 用 PNG 压缩条目），`build.rs` 找 Windows SDK 里最新的 `x64\rc.exe` 编译 `$OUT_DIR/app.rc`（`1 ICON` + 中文 VERSIONINFO，必须写成 **UTF-16LE + BOM**，否则 rc 会按字节数错位报 `RC2133`），再用 `cargo:rustc-link-arg` 链接进 exe；运行时窗口图标由 `src/appicon.rs` 从 `assets/app-icon.png` 解出 `IconData` 挂到 `ViewportBuilder::with_icon`。
+- **Win11 一级菜单探索**（`shell-ext/`）：零依赖手写 COM 虚表的 `IExplorerCommand`（`GetTitle` 返回「打印」、`GetIcon` 指向 exe、只对 `.pdf` 返回 `ECS_ENABLED`），`Invoke` 拿 `IShellItemArray` 里的文件系统路径后以 `DETACHED_PROCESS` 起 `rust-pdf-reader.exe --print …`；`dist/AppxManifest.xml` 是稀疏包（`AllowExternalContent` + `runFullTrust` + `com:SurrogateServer` + `desktop5:Verb`）。签名坑位：`uap10:TrustLevel` 必须是属性、`win32App` 不能同时带 `EntryPoint`、现代菜单只认 `desktop5:ItemType`。结论见上面「Win11 一级菜单」提示。
 
 ## 跨平台
 
@@ -222,7 +241,9 @@ pdfium/        运行时动态库
 - 超大图纸类 PDF 会受 3200px 单页渲染上限约束，放大后不够清晰时可调大 `engine.rs` 中的 `MAX_RENDER_EDGE`。
 - 搜索上限 300 条命中，超长文档需要更精确的关键词。
 - 打印是「整页光栅化」，输出的是位图不是矢量 PDF 内容（所以打印出来的 PDF 里文字不可选中）；页码范围只按起始-结束这一区间处理，`1-3,5` 这类多段范围会被当成 `1-5`。单份打印在 UI 线程同步执行，几百页的大文档会有短时无响应。
-- 右键菜单只挂在 `.pdf` 类型上（`SystemFileAssociations\.pdf`），其他扩展名不会出现；菜单项不会出现在桌面空白处或多文件夹混选时。
+- 右键菜单只挂在 `.pdf` 类型上（`SystemFileAssociations\.pdf`），其他扩展名不会出现；菜单项不会出现在桌面空白处或多文件夹混选时。Win11 上它位于「显示更多选项」里（一级菜单只认已签名 MSIX 包），菜单文字是「打印」。
+- 装到新位置后要重新跑一次 `--install-shell`，注册表里的 exe 路径不会自动跟着变。
+- 自定义缩放百分比超出可打印区时是**居中裁边**，不是自动缩到装得下；横向由驱动 `DEVMODE` 决定，个别老驱动忽略 `dmOrientation` 时靠位图旋转兜底，页面会变成 90° 旋转的横版。
 - 批量打印的「当前页」范围没有意义，按「全部 / 自定义」处理；批量任务串行输出，文件很多时窗口要停留一会儿。
 - 装到新位置后要重新跑一次 `--install-shell`，注册表里的 exe 路径不会自动跟着变。
 

@@ -1,4 +1,4 @@
-//! 资源管理器右键「批量打印」唤起的**独立打印窗口**。
+//! 资源管理器右键「打印」唤起的**独立打印窗口**。
 //!
 //! 为什么单独一个窗口：右键打印时用户根本没打算看 PDF 内容，所以这里既不起阅读器
 //! 主窗口、也不加载页面画布，只显示「要打印哪些文件 + 打印设置」。
@@ -79,10 +79,12 @@ pub fn launch(args: &[String]) {
 
     let height = window_height(paths.len());
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([WINDOW_WIDTH, height])
-            .with_min_inner_size([460.0, 360.0])
-            .with_title(WINDOW_TITLE),
+        viewport: crate::appicon::apply(
+            egui::ViewportBuilder::default()
+                .with_inner_size([WINDOW_WIDTH, height])
+                .with_min_inner_size([460.0, 360.0])
+                .with_title(WINDOW_TITLE),
+        ),
         ..Default::default()
     };
 
@@ -105,11 +107,13 @@ fn normalize(paths: &mut Vec<PathBuf>) {
 
 /// 窗口高度跟着文件数走，单文件时不留下大块空白
 fn window_height(count: usize) -> f32 {
+    // 表单本体（打印机/份数/范围/方向/缩放/汇总/按钮）约 406
+    const FORM: f32 = 406.0;
     if count > 1 {
-        // 表单本体约 372，加上「列表标题 + 边框留白 + 每行 20」（7 行以上改成内部滚动）
-        372.0 + 30.0 + (count.min(7) as f32) * 20.0 + 10.0
+        // 加上「列表标题 + 边框留白 + 每行 20」（7 行以上改成内部滚动）
+        FORM + 30.0 + (count.min(7) as f32) * 20.0 + 10.0
     } else {
-        372.0
+        FORM
     }
 }
 
@@ -161,7 +165,7 @@ impl PrintWindow {
     fn subtitle(&self) -> String {
         let count = self.paths.len();
         if count > 1 {
-            format!("批量打印 {count} 个文件 · 按文件名顺序输出")
+            format!("打印 {count} 个文件 · 按文件名顺序输出")
         } else {
             self.paths
                 .first()
@@ -266,6 +270,8 @@ impl PrintWindow {
                     from,
                     to,
                     scale: self.form.scale,
+                    percent: self.form.percent(),
+                    orientation: self.form.orientation,
                 };
                 print::print(&doc, &job)
             }),

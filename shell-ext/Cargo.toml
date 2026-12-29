@@ -1,0 +1,8 @@
+[package]
+name = "xiudu-shell-ext"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "xiudu_shell_ext"
+crate-type = ["cdylib"]
