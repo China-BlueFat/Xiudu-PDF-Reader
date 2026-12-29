@@ -1,6 +1,6 @@
 # 绣读 · Rust PDF 阅读器
 
-一个用 **Rust** 写的桌面 PDF 阅读器：`eframe / egui` 负责界面，`pdfium`（Chromium 的 PDF 引擎）负责渲染与文本解析。不用 Electron，不用 WebView，单个原生可执行文件。界面是 Windows 11 风格的浅色主题，工具栏全部为矢量图标按钮。
+一个用 **Rust** 写的桌面 PDF 阅读器：`eframe / egui` 负责界面，`pdfium`（Chromium 的 PDF 引擎）负责渲染与文本解析。不用 Electron，不用 WebView，单个原生可执行文件。界面是 Windows 11 风格的浅色主题，工具栏用 Windows 11 的图标素材（缺失字形回落矢量绘制）。
 
 ![主界面](docs/ui-main.png)
 
@@ -16,12 +16,13 @@
 | 全文搜索 | 跨页检索（单次上限 300 条），结果列表点击跳转，当前页命中处黄色高亮 |
 | 夜间反色 | 一键把页面内容反相成黑底白字，画布背景同步变暗（界面始终保持浅色） |
 | 导出 | 工具栏下载图标或 `Ctrl+E`，把当前页导出为 PNG（按页面尺寸 2 倍像素渲染，约 144 DPI） |
-| 打印 | 工具栏打印机图标或 `Ctrl+P`：弹系统打印对话框选打印机、份数与页码范围，再逐页光栅化后走 GDI 打印管线输出 |
+| 打印 | 工具栏打印机图标或 `Ctrl+P`：应用自己的打印页面（不调系统打印对话框）选打印机、份数、页码范围与缩放，再逐页光栅化后走 GDI 打印管线输出 |
+| 批量打印 | 侧栏「文件」页选文件夹，按文件名自然排序列出其中的 PDF；单击/`Ctrl` 点/`Shift` 点/`Ctrl+A` 多选，右键「批量打印所选」，按文件名顺序逐个输出 |
 | 复制文字 | `Ctrl+C` 或右键画布，复制当前页全部文本 |
 | 记忆 | 记住上次打开的文件、页码与反色设置 |
 | 命令行自检 | `--render` 无界面渲染单页为 PNG；`--info` 打印页数、页面尺寸、书签与搜索命中 |
 
-界面采用 Windows 11 浅色配色（画布 `#ECECEC`、面板纯白、强调色 `#0067C0`），所有图标由 `painter` 直接绘制矢量路径（见 `src/theme.rs`），不依赖字体符号，因此不会出现方块；按钮带圆角悬停/按下/选中态。
+界面采用 Windows 11 浅色配色（画布 `#ECECEC`、面板纯白、强调色 `#0067C0`），工具栏图标取自 Windows 11 的 `.ico` 图标素材（`assets/icons/` 内嵌进可执行文件，见 `src/icons.rs`），素材里没有对应字形的按钮（±、‹、›、适宽、整页、1:1、关闭）回落到 `painter` 矢量绘制，因此不会出现方块；按钮带圆角悬停/按下/选中态。
 
 欢迎页：
 
@@ -37,13 +38,11 @@
 
 ![搜索](docs/ui-search.png)
 
-打印走的是系统打印对话框，可换打印机、改份数、只印其中几页：
-
-![打印](docs/ui-print.png)
-
-实际打印产物（用 Microsoft Print to PDF 把示例文档印成 PDF 后回读第 2 页，可见等比缩放、居中与文字清晰度）：
+打印走应用自己的打印页面，可换打印机、改份数、只印其中几页、选缩放方式：
 
 ![打印产物](docs/print-output.png)
+
+批量打印：「文件」页签选中多个 PDF 后右键，按文件名自然排序的顺序逐个输出（`第2章` 排在 `第10章` 前，`附录A` 最后）。
 
 ## 构建与运行
 
@@ -99,7 +98,7 @@ rust-pdf-reader.exe --info  <input.pdf> [关键词]            # 打印页数/�
 | `Ctrl+O` | 打开文件 |
 | `Ctrl+F` | 聚焦全文搜索框（回车执行） |
 | `Ctrl+E` | 导出当前页 PNG |
-| `Ctrl+P` | 打印（系统打印对话框） |
+| `Ctrl+P` | 打印（应用内打印页面） |
 | `Ctrl+C` | 复制当前页文字 |
 | `Ctrl+滚轮` / 捏合 | 缩放 |
 | `→` `PageDown` `空格` | 下一页 |
@@ -114,11 +113,14 @@ rust-pdf-reader.exe --info  <input.pdf> [关键词]            # 打印页数/�
 
 ```
 src/
-  main.rs     界面与交互：工具栏、画布、侧栏、状态栏、快捷键、字体
-  theme.rs    Windows 11 浅色主题：配色、排版、矢量图标、图标按钮、圆角输入框
+  main.rs     界面与交互：工具栏、画布、侧栏（目录/搜索/文件）、状态栏、打印页面、批量打印、快捷键
+  theme.rs    Windows 11 浅色主题：配色、排版、图标按钮、圆角输入框、矢量图标兜底
+  icons.rs    Windows 11 图标素材：自研 ICO 解码（PNG/BMP 条目）+ 纹理缓存 + 按需着色
   engine.rs   pdfium 封装：库加载、文档打开、页面栅格化、文本与书签、搜索命中矩形
-  print.rs    Windows 打印：系统打印对话框 + GDI 逐页输出（其他平台返回不支持）
+  print.rs    打印：应用内打印参数 + Win32/GDI 逐页输出（其他平台返回不支持）
   prefs.rs    偏好持久化（%APPDATA%\rust-pdf-reader\prefs.txt，key<TAB>value）
+assets/
+  icons/      内嵌的 Windows 11 .ico 图标（folder/document/notepad/magnifier/contrast/download/printer/explorer）
 tests/
   sample.pdf  3 页、带 3 级书签的测试文档（tools/make_sample_pdf.py 生成）
 tools/
@@ -134,9 +136,10 @@ pdfium/       运行时动态库
 - **翻页手感**：滚轮先平移，滚出边界后才累积到 60 单位阈值并翻页，配 220ms 冷却，防止一次滚动连翻多页。
 - **搜索高亮**：pdfium 返回每处命中在页面上的矩形列表（PDF pt 坐标，原点左下），按当前 `image_rect` 与缩放换算成屏幕矩形绘制；跨行命中会有多个矩形。
 - **夜间反色**：对渲染出的 RGBA 做 255−通道 反相（保留 alpha），比叠一层滤镜更干净，也不影响搜索高亮层；只作用于页面与画布，界面本身是固定的浅色。
-- **图标与主题**：`theme.rs` 里用 `Painter` 的线段/折线/矩形拼出 15 个图标（文件夹、翻页箭头、加减、适宽、整页、1:1、目录、放大镜、反色、导出、打印、关闭），按 `Icon` 枚举集中绘制；图标按钮统一 30×30、6px 圆角，悬停/按下/选中三态分别用浅灰底、深一点的灰底、`#E6F1FB` 底 + `#0067C0` 图标。全局样式通过 `ctx.set_theme(ThemePreference::Light)` + `ctx.set_style_of(Theme::Light, ...)` 强制浅色（egui 0.35 起 `Context` 没有 `set_style`）。
+- **图标与主题**：`src/icons.rs` 把 `assets/icons/*.ico` 用 `include_bytes!` 内嵌，自研解析 ICONDIR 后取面积最大的条目（PNG 条目走 `image` 解码，BMP 条目按 `BITMAPINFOHEADER` 自下而上取 BGRA），Lanczos3 缩到 64px 存成 egui 纹理，绘制时按需乘色；`theme.rs` 的 `draw_icon` 先试图材，取不到再回落 `Painter` 矢量路径（±、‹、›、适宽、整页、1:1、关闭 X）。图标按钮统一 30×30、6px 圆角，悬停/按下/选中三态分别用浅灰底、深一点的灰底、`#E6F1FB` 底 + `#0067C0` 图标。全局样式通过 `ctx.set_theme(ThemePreference::Light)` + `ctx.set_style_of(Theme::Light, ...)` 强制浅色（egui 0.35 起 `Context` 没有 `set_style`）。
 - **中文字体**：启动时加载系统 `msyh.ttc`（微软雅黑）作为 egui 默认字体，避免中文显示为方框。
-- **打印**（`src/print.rs`，`windows-sys`）：`PrintDlgW` 弹系统打印对话框（`PD_RETURNDC | PD_NOSELECTION`，`nMinPage/nMaxPage` 填真实页数），用户取消时 `CommDlgExtendedError()` 返回 0，按「已取消打印」处理；拿到打印机 `HDC` 后用 `GetDeviceCaps` 取 `LOGPIXELSX/Y` 与可打印区 `HORZRES/VERTRES`，每页按纸张 DPI 算目标像素、等比缩放并居中，`pdfium` 渲染后把未预乘 RGBA 合成到白底、转成 BGRA 的 `BITMAPINFOHEADER`（`biHeight` 取负表示自上而下），再用 `StretchDIBits`（`HALFTONE`）画到纸上，`StartPage/EndPage` 逐页提交，最后由 `EndDoc` 交给打印队列。选「页码范围」时只印 `nFromPage..nToPage`。打印在 UI 线程同步执行，中途会先重绘一帧显示「正在发送」，完成后状态栏提示「已发送 N 页 → 打印机名」。
+- **打印**（`src/print.rs`，`windows-sys`）：不再调 `PrintDlgW`，打印机由界面下拉框给出名字——`EnumPrintersW`（本机+网络，`PRINTER_INFO_4W`）列打印机、`GetDefaultPrinterW` 取默认值；`CreateDCW(null, 名字, …)` 直接拿该打印机的 `HDC`，`GetDeviceCaps` 取 `LOGPIXELSX/Y` 与可打印区 `HORZRES/VERTRES`，每页按纸张 DPI 算目标像素、等比缩放（「适合页面」，或「实际大小 1:1」）后居中，`pdfium` 渲染出的未预乘 RGBA 先合成到白底、转 BGRA 的 `BITMAPINFOHEADER`（`biHeight` 取负表示自上而下），再用 `StretchDIBits`（`HALFTONE`）贴进纸张，`StartPage/EndPage` 逐页提交，`EndDoc` 交给打印队列；份数不依赖驱动的排序功能，自己循环输出保证张数。`DOCINFO` 只写文件主名，避免「打印到 PDF」的默认文件名带应用后缀。
+- **批量打印**（`main.rs`）：侧栏「文件」页用 `read_dir` + 自然排序（数字段按数值比较，`第2章` 在 `第10章` 前）列出 PDF；多选后右键「批量打印所选」，按排序结果逐个文件走同一条打印管线。因为 pdfium 绑定是进程级单例、文档句柄不能跨线程，批量任务是「每帧推进一个文件」，状态栏实时显示 `批量打印 i/N：文件名`，结束后汇总张数与失败列表。
 
 ## 跨平台
 
@@ -153,7 +156,8 @@ pdfium/       运行时动态库
 - 不支持加密/受保护 PDF 的密码输入流程，不支持 PDF 表单填写与批注。
 - 超大图纸类 PDF 会受 3200px 单页渲染上限约束，放大后不够清晰时可调大 `engine.rs` 中的 `MAX_RENDER_EDGE`。
 - 搜索上限 300 条命中，超长文档需要更精确的关键词。
-- 打印是「整页光栅化」，输出的是位图不是矢量 PDF 内容（所以打印出来的 PDF 里文字不可选中）；页码范围只按起始-结束这一区间处理，`1-3,5` 这类多段范围会被当成 `1-5`。打印在 UI 线程同步执行，几百页的大文档会有一段时间界面无响应。
+- 打印是「整页光栅化」，输出的是位图不是矢量 PDF 内容（所以打印出来的 PDF 里文字不可选中）；页码范围只按起始-结束这一区间处理，`1-3,5` 这类多段范围会被当成 `1-5`。打印在 UI 线程同步执行，批量打印时逐帧推进，几百页的大文档会有短时无响应。
+- 批量打印目前是「应用内文件列表 + 右键菜单」，还没有接 Windows 资源管理器外壳扩展（那需要写 COM `IShellExtInit`/`IContextMenu`，是另一套东西）；批量时「当前页」范围不适用，按「全部 / 自定义」处理。
 
 ## 许可
 
