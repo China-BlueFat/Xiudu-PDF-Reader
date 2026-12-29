@@ -419,18 +419,87 @@ pub fn field<R>(ui: &mut Ui, width: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
         .inner
 }
 
-/// 主按钮：强调色实心，用于欢迎页
+/// 文字按钮的通用画法：圆角底板 + 正中文字。
+///
+/// 不用 `egui::Button`：它按**外层布局的对齐方式**摆文字（`Layout::right_to_left`
+/// 下文字会贴到右上角），而对话框按钮必须居中。这里直接按矩形中心画。
+fn paint_button(
+    ui: &mut Ui,
+    text: &str,
+    size: Vec2,
+    fill: Color32,
+    hover: Color32,
+    pressed: Color32,
+    stroke: Stroke,
+    text_color: Color32,
+) -> Response {
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let enabled = ui.is_enabled();
+    let hovered = enabled && response.hovered();
+    let down = enabled && response.is_pointer_button_down_on();
+
+    let background = if !enabled {
+        Color32::from_rgb(0xE9, 0xE9, 0xE9)
+    } else if down {
+        pressed
+    } else if hovered {
+        hover
+    } else {
+        fill
+    };
+
+    let painter = ui.painter();
+    painter.rect(rect, CornerRadius::same(6), background, stroke, StrokeKind::Inside);
+    painter.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        text,
+        FontId::proportional(14.0),
+        if enabled { text_color } else { TEXT_DISABLED },
+    );
+
+    if hovered {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    response
+}
+
+/// 主按钮：强调色实心，用于欢迎页、打印窗口的「打印」
 pub fn primary_button(ui: &mut Ui, text: &str) -> Response {
-    let button = egui::Button::new(
-        egui::RichText::new(text)
-            .color(Color32::WHITE)
-            .size(14.0)
-            .strong(),
+    primary_button_sized(ui, text, vec2(140.0, 34.0))
+}
+
+/// 同 [`primary_button`]，尺寸由调用方定
+pub fn primary_button_sized(ui: &mut Ui, text: &str, size: Vec2) -> Response {
+    paint_button(
+        ui,
+        text,
+        size,
+        ACCENT,
+        Color32::from_rgb(0x00, 0x5A, 0xA8),
+        Color32::from_rgb(0x00, 0x4C, 0x8F),
+        Stroke::NONE,
+        Color32::WHITE,
     )
-    .fill(ACCENT)
-    .corner_radius(CornerRadius::same(6))
-    .min_size(vec2(140.0, 34.0));
-    ui.add(button).on_hover_cursor(CursorIcon::PointingHand)
+}
+
+/// 次要按钮（「取消」「关闭」）：白底 + 细边
+pub fn secondary_button(ui: &mut Ui, text: &str) -> Response {
+    secondary_button_sized(ui, text, vec2(88.0, 34.0))
+}
+
+/// 同 [`secondary_button`]，尺寸由调用方定
+pub fn secondary_button_sized(ui: &mut Ui, text: &str, size: Vec2) -> Response {
+    paint_button(
+        ui,
+        text,
+        size,
+        SURFACE,
+        Color32::from_rgb(0xF5, 0xF5, 0xF5),
+        Color32::from_rgb(0xEA, 0xEA, 0xEA),
+        Stroke::new(1.0, Color32::from_rgb(0xDA, 0xDA, 0xDA)),
+        TEXT,
+    )
 }
 
 /// 页面卡片阴影（画在页面白底外侧，营造纸张浮起的感觉）
@@ -445,4 +514,85 @@ pub fn paint_page_shadow(painter: &egui::Painter, page_rect: Rect) {
         CornerRadius::same(2),
         Color32::from_black_alpha(14),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eframe::egui::Align;
+
+    /// 收集这一帧里所有文字字形在屏幕上的中心点
+    fn text_centers(ctx: &egui::Context, raw: egui::RawInput, add: impl FnMut(&mut Ui)) -> Vec<Pos2> {
+        let mut centers = Vec::new();
+        let output = ctx.run_ui(raw, add);
+        for clipped in &output.shapes {
+            collect(&clipped.shape, &mut centers);
+        }
+        centers
+    }
+
+    fn collect(shape: &Shape, out: &mut Vec<Pos2>) {
+        match shape {
+            Shape::Text(text) => {
+                let size = text.galley.size();
+                out.push(text.pos + vec2(size.x * 0.5, size.y * 0.5));
+            }
+            Shape::Vec(shapes) => {
+                for child in shapes {
+                    collect(child, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn raw() -> egui::RawInput {
+        let mut raw = egui::RawInput::default();
+        raw.screen_rect = Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 400.0)));
+        raw
+    }
+
+    /// 按钮文字必须落在按钮正中——尤其是「取消 / 打印」这种放在
+    /// `right_to_left` 布局里的按钮（egui 自己的 Button 在这种布局下会把文字顶到角上）
+    #[test]
+    fn button_text_sits_in_the_middle() {
+        let ctx = egui::Context::default();
+        apply(&ctx);
+        let mut rect = Rect::ZERO;
+        let centers = text_centers(&ctx, raw(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.with_layout(egui::Layout::right_to_left(Align::Min), |ui| {
+                    rect = primary_button_sized(ui, "打印", vec2(140.0, 34.0)).rect;
+                });
+            });
+        });
+
+        assert_eq!(centers.len(), 1, "按钮应当只有一段文字");
+        let offset = centers[0] - rect.center();
+        assert!(
+            offset.x.abs() < 1.0 && offset.y.abs() < 1.0,
+            "文字偏离按钮中心 {offset:?}（按钮 {rect:?}）"
+        );
+    }
+
+    /// 次要按钮同一套画法，两个按钮并排时也不许偏
+    #[test]
+    fn secondary_button_centered_too() {
+        let ctx = egui::Context::default();
+        apply(&ctx);
+        let mut rect = Rect::ZERO;
+        let centers = text_centers(&ctx, raw(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                    rect = secondary_button(ui, "取消").rect;
+                });
+            });
+        });
+        assert_eq!(centers.len(), 1);
+        let offset = centers[0] - rect.center();
+        assert!(
+            offset.x.abs() < 1.0 && offset.y.abs() < 1.0,
+            "文字偏离按钮中心 {offset:?}"
+        );
+    }
 }

@@ -38,8 +38,6 @@ pub struct FormScope {
 const PREVIEW_RENDER_PX: f32 = 560.0;
 /// 预览区底板颜色
 const PREVIEW_BG: Color32 = Color32::from_rgb(0xF2, 0xF2, 0xF2);
-/// 预览面板宽度（printwin 与阅读器模态共用）
-pub const PREVIEW_W: f32 = 236.0;
 /// 预览面板高度：单文件时的基准高度，多文件窗口会被文件列表撑高
 pub const PREVIEW_H: f32 = 300.0;
 /// 表单列宽度（字段名 62 + 下拉 300）
@@ -291,10 +289,10 @@ impl PrintForm {
         }
     }
 
-    /// 表单真正画出来要多高（到分隔线的高度 + 按钮行）；还没画过时返回 0
+    /// 表单字段区真正画出来要多高（到分隔线为止，不含底部按钮条）；还没画过时返回 0
     pub fn natural_height(&self) -> f32 {
         if self.last_height > 0.0 {
-            self.last_height + BUTTON_H
+            self.last_height
         } else {
             0.0
         }
@@ -352,12 +350,12 @@ impl PrintForm {
         }
     }
 
-    /// 画表单（不含标题/副标题），返回用户点了哪个按钮。
+    /// 画表单字段（不含标题、不含底部「取消 / 打印」，那两个按钮在窗口底部条里）。
     ///
-    /// min_height 是这一列的目标高度（= 旁边预览面板的高度），按钮会压到它的底部。
-    pub fn ui(&mut self, ui: &mut egui::Ui, scope: &FormScope, min_height: f32) -> FormAction {
+    /// 只负责把六个字段行按顺序排好，高度由内容决定；多出来的高度由调用方分配
+    /// （预览面板跟着长高、窗口太矮时整块滚动）。
+    pub fn ui(&mut self, ui: &mut egui::Ui, scope: &FormScope) {
         let batch_mode = scope.batch;
-        let mut action = FormAction::None;
         let top = ui.cursor().top();
 
         // 固定宽度的左对齐字段名，各行才能对齐成一条线
@@ -498,32 +496,8 @@ impl PrintForm {
 
         ui.add_space(10.0);
         ui.separator();
-        // 记下到分隔线为止用掉的高度（不含把按钮压到底部的留白、也不含按钮行），
-        // 窗口高度 = 这里 + BUTTON_H，和真正画出来的高度一致
+        // 记下到分隔线为止用掉的高度：窗口据此算「刚好够用」的初始/增量尺寸
         self.last_height = ui.cursor().top() - top;
-        // 把「取消 / 打印」压到内容底部：先吃掉右侧列剩下的高度，
-        // 这样单文件（内容比预览矮）时按钮和预览图底边对齐，不会浮在中间
-        let rest = min_height - (ui.cursor().top() - top) - BUTTON_H;
-        if rest > 0.0 {
-            ui.add_space(rest);
-        }
-        ui.add_space(8.0);
-        // 右对齐的「取消 / 打印」：从右往左排，顶到上面算好的位置（垂直用 Min，
-        // 否则 egui 会把按钮在这片剩余高度里垂直居中，位置就飘了）
-        ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-            if theme::primary_button(ui, "打印").clicked() {
-                action = FormAction::Print;
-            }
-            ui.add_space(2.0);
-            let cancel_button = egui::Button::new(egui::RichText::new("取消").size(14.0))
-                .min_size(vec2(88.0, BUTTON_H))
-                .corner_radius(CornerRadius::same(6));
-            if ui.add(cancel_button).clicked() {
-                action = FormAction::Cancel;
-            }
-        });
-
-        action
     }
 
     /// 打印机下拉框：圆角输入框外观 + 自定义弹层（选中项带勾、默认打印机带标记）
@@ -683,11 +657,9 @@ fn truncate(text: &str, max_chars: usize) -> String {
     result
 }
 
-/// 底部「取消 / 打印」这一行的高度
-pub const BUTTON_H: f32 = 34.0;
-/// 表单五行字段（打印机/份数/页面范围/方向/缩放）+ 分隔线 + 按钮的基准高度：
+/// 表单六个字段行 + 分隔线的基准高度：
 /// 开窗时先按它算初始尺寸，之后每帧用 [`PrintForm::natural_height`] 的实测值校正
-pub const BASE_ROWS_H: f32 = 226.0;
+pub const BASE_ROWS_H: f32 = 192.0;
 /// 多一行选项（色彩、自定义范围）大约多出来的高度
 pub const EXTRA_ROW_H: f32 = 32.0;
 

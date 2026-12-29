@@ -28,10 +28,18 @@ use crate::theme::{self, TEXT, TEXT_WEAK};
 
 /// 窗口标题
 const WINDOW_TITLE: &str = "打印 — 咻DO";
-/// 窗口宽度：预览 236 + 间距 14 + 表单 366 + 两侧边距
+/// 开窗默认宽度：预览 236 + 间距 14 + 表单 366 + 两侧边距
 const WINDOW_WIDTH: f32 = 650.0;
-/// 标题栏高度（标题 + 文件名）
+/// 标题栏高度（标题 + 文件名）：首帧估算值，之后用实测值
 const HEADER_H: f32 = 62.0;
+/// 底部按钮条高度：首帧估算值，之后用实测值
+const BOTTOM_H: f32 = 53.0;
+/// 配置区上下内边距合计
+const CENTRAL_PAD: f32 = 16.0;
+/// 预览与表单之间的间距
+const COLUMN_GAP: f32 = 14.0;
+/// 预览面板的最小高度（单文件、表单也矮时的基准）
+const MIN_WINDOW: [f32; 2] = [560.0, 300.0];
 /// 开窗口前先等这么久没新文件，抓「同一批几乎同时触发」的其他进程
 const COLLECT_QUIET: Duration = Duration::from_millis(120);
 /// 这段等待的总超时，兜住极端情况
@@ -102,7 +110,8 @@ pub fn launch(args: &[String]) {
         viewport: crate::appicon::apply(
             egui::ViewportBuilder::default()
                 .with_inner_size([WINDOW_WIDTH, height])
-                .with_min_inner_size([640.0, 360.0])
+                .with_min_inner_size(MIN_WINDOW)
+                .with_resizable(true)
                 .with_title(WINDOW_TITLE),
         ),
         ..Default::default()
@@ -156,7 +165,45 @@ fn content_height(rows_h: f32, count: usize) -> f32 {
 
 /// 窗口高度跟着文件数与表单行数走，单文件时不留下大块空白
 fn window_height(rows_h: f32, count: usize) -> f32 {
-    HEADER_H + content_height(rows_h, count) + 16.0
+    HEADER_H + CENTRAL_PAD + content_height(rows_h, count) + BOTTOM_H
+}
+
+/// 待打印的文件列表：多文件才画。
+///
+/// 列表高度跟着窗口走（`max_height` 是这一列能分给它的高度），最多露 14 行，
+/// 再多就在框内滚动，不会把下面的设置项顶掉。
+fn show_file_list(ui: &mut egui::Ui, paths: &[PathBuf], max_height: f32) {
+    if paths.len() <= 1 {
+        return;
+    }
+    egui::Frame::NONE
+        .fill(theme::FIELD_BG)
+        .stroke(egui::Stroke::new(1.0, theme::DIVIDER))
+        .corner_radius(egui::CornerRadius::same(6))
+        .inner_margin(Margin::symmetric(8, 6))
+        .show(ui, |ui| {
+            let rows = ((max_height - 12.0) / 22.0).floor().clamp(2.0, 14.0);
+            egui::ScrollArea::vertical()
+                .max_height(rows * 22.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    for (index, path) in paths.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!("{}.", index + 1))
+                                    .size(12.0)
+                                    .color(theme::TEXT_DISABLED),
+                            );
+                            ui.label(
+                                egui::RichText::new(crate::file_label(path))
+                                    .size(12.5)
+                                    .color(TEXT),
+                            );
+                        });
+                    }
+                });
+        });
+    ui.add_space(10.0);
 }
 
 /// 打印进度（每帧推进一个文件，和阅读器里的批量打印同一个套路）
@@ -183,8 +230,16 @@ struct PrintWindow {
     current_page: usize,
     /// 上一帧量出来的表单自然高度，窗口高度靠它保持贴合
     rows_h: f32,
-    /// 上一次已经请求过的配置区高度，变了才重新设窗口尺寸
-    content_h: f32,
+    /// 实测的标题栏高度
+    header_h: f32,
+    /// 实测的底部按钮条高度
+    bottom_h: f32,
+    /// 还允不允许自动改窗口尺寸（用户手动拖过之后就交给他）
+    auto_size: bool,
+    /// 上一次请求过的窗口内高
+    requested_h: f32,
+    /// 请求尺寸后等视口生效的帧数，避免把自己的改动误判成用户拖动
+    settle: u8,
     run: Option<Run>,
     report: Option<Report>,
     /// 预览用的页面缩略图（左栏）
@@ -219,7 +274,11 @@ impl PrintWindow {
             paths,
             current_page,
             rows_h: initial_rows_h(),
-            content_h: content_height(initial_rows_h(), batch_count),
+            header_h: HEADER_H,
+            bottom_h: BOTTOM_H,
+            auto_size: true,
+            requested_h: window_height(initial_rows_h(), batch_count),
+            settle: 4,
             run: None,
             report: None,
             preview: printform::Preview::default(),
@@ -229,6 +288,33 @@ impl PrintWindow {
             engine_error: None,
             collector: Some(collector),
             next_scan: Instant::now() + SCAN_INTERVAL,
+        }
+    }
+
+    /// 用户自己拉过窗口吗：拉过就不再自动改高度，布局跟着他的手走
+    fn track_resize(&mut self, ctx: &egui::Context) {
+        if self.settle > 0 {
+            self.settle -= 1;
+            return;
+        }
+        let Some(inner) = ctx.input(|input| input.viewport().inner_rect) else {
+            return;
+        };
+        if (inner.height() - self.requested_h).abs() > 3.0 {
+            self.auto_size = false;
+        }
+    }
+
+    /// 内容变了就把窗口调到「刚好够看」；用户手动调过尺寸后不再插手
+    fn auto_fit(&mut self, ctx: &egui::Context, content: f32) {
+        if !self.auto_size {
+            return;
+        }
+        let needed = self.header_h + CENTRAL_PAD + content + self.bottom_h;
+        if (needed - self.requested_h).abs() > 1.0 {
+            self.requested_h = needed;
+            self.settle = 4;
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(WINDOW_WIDTH, needed)));
         }
     }
 
@@ -307,10 +393,7 @@ impl PrintWindow {
             self.form = PrintForm::new(self.paths.len() > 1, 1);
             self.preview_doc = None;
             self.preview.reset();
-            let height = window_height(self.rows_h, self.paths.len());
-            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(
-                WINDOW_WIDTH, height,
-            )));
+            // 新文件会让文件列表变高，交给 auto_fit 去调窗口尺寸
         }
         ctx.request_repaint();
     }
@@ -398,7 +481,7 @@ impl PrintWindow {
 
     fn show_header(&mut self, ui: &mut egui::Ui) {
         let subtitle = self.subtitle();
-        egui::Panel::top(egui::Id::new("print-header"))
+        let header = egui::Panel::top(egui::Id::new("print-header"))
             .frame(
                 egui::Frame::NONE
                     .fill(theme::SURFACE)
@@ -411,51 +494,62 @@ impl PrintWindow {
                     ui.label(egui::RichText::new(text).size(12.0).color(TEXT_WEAK));
                 }
             });
+        self.header_h = header.response.rect.height();
     }
 
-    fn show_file_list(&self, ui: &mut egui::Ui) {
-        if self.paths.len() <= 1 {
-            return;
+    /// 底部按钮条：配置阶段是「取消 / 打印」，打印完是「关闭」，打印中不放按钮
+    fn show_bottom(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) -> FormAction {
+        // 打印进行中：底部整条都不画，进度页面占满窗口
+        if self.run.is_some() && self.report.is_none() {
+            return FormAction::None;
         }
-        egui::Frame::NONE
-            .fill(theme::FIELD_BG)
-            .stroke(egui::Stroke::new(1.0, theme::DIVIDER))
-            .corner_radius(egui::CornerRadius::same(6))
-            .inner_margin(Margin::symmetric(8, 6))
+
+        let mut action = FormAction::None;
+        let report = self.report.is_some();
+
+        let bar = egui::Panel::bottom(egui::Id::new("print-buttons"))
+            .frame(egui::Frame::NONE.fill(theme::SURFACE).inner_margin(Margin {
+                left: 14,
+                right: 14,
+                top: 8,
+                bottom: 10,
+            }))
             .show(ui, |ui| {
-                egui::ScrollArea::vertical()
-                    .max_height(6.0 * 22.0)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        for (index, path) in self.paths.iter().enumerate() {
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    egui::RichText::new(format!("{}.", index + 1))
-                                        .size(12.0)
-                                        .color(theme::TEXT_DISABLED),
-                                );
-                                ui.label(
-                                    egui::RichText::new(crate::file_label(path))
-                                        .size(12.5)
-                                        .color(TEXT),
-                                );
-                            });
+                ui.separator();
+                ui.add_space(6.0);
+                // 从右往左排：最右边是主按钮，和 Windows 对话框一致
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if report {
+                        if theme::secondary_button(ui, "关闭").clicked() {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         }
-                    });
+                    } else {
+                        if theme::primary_button(ui, "打印").clicked() {
+                            action = FormAction::Print;
+                        }
+                        ui.add_space(4.0);
+                        if theme::secondary_button(ui, "取消").clicked() {
+                            action = FormAction::Cancel;
+                        }
+                    }
+                });
             });
-        ui.add_space(10.0);
+        self.bottom_h = bar.response.rect.height();
+        action
     }
 }
 
 impl eframe::App for PrintWindow {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        self.show_header(ui);
-
         // 后到的文件并进列表（配置阶段）
         self.scan_queue(&ctx);
         // 每帧推进一个文件
         self.tick(&ctx);
+
+        self.show_header(ui);
+        let action = self.show_bottom(&ctx, ui);
+        self.track_resize(&ctx);
 
         egui::CentralPanel::default()
             .frame(
@@ -499,18 +593,6 @@ impl eframe::App for PrintWindow {
                                 }
                             });
                     }
-
-                    ui.add_space(12.0);
-                    ui.separator();
-                    ui.add_space(8.0);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let button = egui::Button::new(egui::RichText::new("关闭").size(14.0))
-                            .min_size(vec2(100.0, 34.0))
-                            .corner_radius(egui::CornerRadius::same(6));
-                        if ui.add(button).clicked() {
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                        }
-                    });
 
                     // 成功时留一小会儿让人看清结果，再自动关窗
                     if ok {
@@ -567,39 +649,55 @@ impl eframe::App for PrintWindow {
                     self.rows_h = self.form.natural_height();
                 }
                 let count = self.paths.len();
-                let height = content_height(self.rows_h, count);
-                // 内容高度变了就重设窗口尺寸，保证按钮始终完整露在窗口里
-                if (height - self.content_h).abs() > 0.5 {
-                    self.content_h = height;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(
-                        WINDOW_WIDTH,
-                        HEADER_H + height + 16.0,
-                    )));
-                }
-                let form_height = height - list_height(count);
-                let scope = self.scope();
-                let mut action = FormAction::None;
-                ui.horizontal_top(|ui| {
-                    self.preview
-                        .show(ui, vec2(printform::PREVIEW_W, height), &self.form);
-                    ui.add_space(14.0);
-                    ui.vertical(|ui| {
-                        ui.set_width(printform::FORM_W);
-                        self.show_file_list(ui);
-                        action = self.form.ui(ui, &scope, form_height);
-                    });
-                });
+                let content = content_height(self.rows_h, count);
+                // 内容变了就把窗口调到刚好够（用户手动拖过尺寸后不再插手）
+                self.auto_fit(&ctx, content);
 
-                match action {
-                    FormAction::Print => self.start(&ctx),
-                    FormAction::Cancel => {
-                        // 取消时把还没打的文件从队列里丢掉，免得下次突然冒出来
-                        let _ = drain_queue();
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                    }
-                    FormAction::None => {}
-                }
+                // 窗口多大就用多大：预览吃掉剩余宽度和全部高度，表单列固定宽。
+                // 窗口被拖得比内容还小时整块可滚动，按钮永远钉在窗口底部不会丢。
+                let avail = ui.available_size();
+                let height = avail.y.max(content);
+
+                let scope = self.scope();
+                let preview = &self.preview;
+                let paths = &self.paths;
+                let form = &mut self.form;
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        // 宽度在滚动区里量：需要竖向滚动条时会自动扣掉它的宽度
+                        let row_w = ui.available_width();
+                        let form_w = printform::FORM_W.min((row_w - COLUMN_GAP - 140.0).max(180.0));
+                        let preview_w = (row_w - COLUMN_GAP - form_w).max(120.0);
+                        ui.set_min_height(height);
+                        ui.horizontal_top(|ui| {
+                            // 两栏之间只用下面那个 add_space 控制间距，别叠加默认 item 间距
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            preview.show(ui, vec2(preview_w, height), form);
+                            ui.add_space(COLUMN_GAP);
+                            ui.allocate_ui_with_layout(
+                                vec2(form_w, height),
+                                egui::Layout::top_down(egui::Align::Min),
+                                |ui| {
+                                    ui.set_width(form_w);
+                                    let list_max = (height * 0.45).max(66.0);
+                                    show_file_list(ui, paths, list_max);
+                                    form.ui(ui, &scope);
+                                },
+                            );
+                        });
+                    });
             });
+
+        match action {
+            FormAction::Print => self.start(&ctx),
+            FormAction::Cancel => {
+                // 取消时把还没打的文件从队列里丢掉，免得下次突然冒出来
+                let _ = drain_queue();
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            FormAction::None => {}
+        }
     }
 }
 
