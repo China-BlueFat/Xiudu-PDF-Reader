@@ -241,6 +241,8 @@ struct PageTexture {
 struct PrintDialog {
     open: bool,
     form: printform::PrintForm,
+    /// 左侧页面预览
+    preview: printform::Preview,
 }
 
 impl Default for PrintDialog {
@@ -248,6 +250,7 @@ impl Default for PrintDialog {
         Self {
             open: false,
             form: printform::PrintForm::new(false, 0),
+            preview: printform::Preview::default(),
         }
     }
 }
@@ -512,6 +515,7 @@ impl ReaderApp {
     fn open_print_dialog(&mut self) {
         // 每次打开都换一份新表单：打印机重新枚举、范围回到「全部页」
         self.print_dialog.form = printform::PrintForm::new(false, self.page_count());
+        self.print_dialog.preview.reset();
         self.print_dialog.open = true;
     }
 
@@ -530,10 +534,27 @@ impl ReaderApp {
 
         let mut action = printform::FormAction::None;
 
+        // 预览：把「这次要打的第一页」渲染成缩略图，放在表单左边
+        let first = self.print_dialog.form.first_page(self.page + 1);
+        if let Some(doc) = self.doc.as_ref() {
+            self.print_dialog.preview.ensure(ctx, doc, first);
+        }
+
         let modal = egui::Modal::new(egui::Id::new("print-dialog")).show(ctx, |ui| {
-            ui.set_width(440.0);
+            let width = printform::PREVIEW_W + 14.0 + printform::FORM_W;
+            ui.set_width(width);
             printform::title(ui, &subtitle);
-            action = self.print_dialog.form.ui(ui, &scope);
+            ui.add_space(2.0);
+            ui.horizontal_top(|ui| {
+                self.print_dialog
+                    .preview
+                    .show(ui, egui::vec2(printform::PREVIEW_W, printform::PREVIEW_H));
+                ui.add_space(14.0);
+                ui.vertical(|ui| {
+                    ui.set_width(printform::FORM_W);
+                    action = self.print_dialog.form.ui(ui, &scope, printform::PREVIEW_H);
+                });
+            });
         });
 
         if modal.should_close() {
@@ -1224,9 +1245,26 @@ impl ReaderApp {
         ui.vertical_centered(|ui| {
             ui.add_space(rect.height() * 0.2);
 
-            // 图标
-            let (icon_rect, _) = ui.allocate_exact_size(vec2(56.0, 56.0), Sense::hover());
-            theme::draw_icon(ui.painter(), icon_rect, Icon::Document, Color32::from_rgb(0x8A, 0x8A, 0x8A));
+            // 图标：直接用真实的应用 logo（assets/app-icon.png），和任务栏、标题栏保持一致
+            let logo = appicon::texture(ui.ctx());
+            let logo_side = 56.0;
+            let (logo_rect, _) = ui.allocate_exact_size(vec2(logo_side, logo_side), Sense::hover());
+            match logo {
+                Some(texture) => {
+                    ui.painter().image(
+                        texture.id(),
+                        logo_rect,
+                        egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                }
+                None => theme::draw_icon(
+                    ui.painter(),
+                    logo_rect.shrink(8.0),
+                    Icon::Document,
+                    Color32::from_rgb(0x8A, 0x8A, 0x8A),
+                ),
+            }
 
             ui.add_space(10.0);
             ui.label(

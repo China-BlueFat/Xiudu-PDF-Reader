@@ -21,15 +21,19 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Result, anyhow};
 use eframe::egui::{self, Margin, vec2};
 
-use crate::engine::Engine;
+use crate::engine::{Engine, PdfDoc};
 use crate::print;
-use crate::printform::{FormAction, FormScope, PrintForm};
+use crate::printform::{self, FormAction, FormScope, PrintForm};
 use crate::theme::{self, TEXT, TEXT_WEAK};
 
 /// 窗口标题
 const WINDOW_TITLE: &str = "打印 — 咻DO";
-/// 窗口宽度
-const WINDOW_WIDTH: f32 = 560.0;
+/// 窗口宽度：预览 236 + 间距 14 + 表单 366 + 两侧边距
+const WINDOW_WIDTH: f32 = 650.0;
+/// 标题栏高度（标题 + 文件名）
+const HEADER_H: f32 = 62.0;
+/// 表单本体高度（五行字段 + 分隔线 + 按钮，不含文件列表）
+const ROWS_H: f32 = 285.0;
 /// 开窗口前先等这么久没新文件，抓「同一批几乎同时触发」的其他进程
 const COLLECT_QUIET: Duration = Duration::from_millis(120);
 /// 这段等待的总超时，兜住极端情况
@@ -82,7 +86,7 @@ pub fn launch(args: &[String]) {
         viewport: crate::appicon::apply(
             egui::ViewportBuilder::default()
                 .with_inner_size([WINDOW_WIDTH, height])
-                .with_min_inner_size([460.0, 360.0])
+                .with_min_inner_size([640.0, 360.0])
                 .with_title(WINDOW_TITLE),
         ),
         ..Default::default()
@@ -105,16 +109,24 @@ fn normalize(paths: &mut Vec<PathBuf>) {
     paths.dedup();
 }
 
+/// 文件列表占的高度（多文件才展开）
+fn list_height(count: usize) -> f32 {
+    if count > 1 {
+        // 列表外框 12px 内边距 + 每行 30px，最多露 6 行，再多就在列表内部滚动，末尾留 10px
+        34.0 + (count.min(6) as f32) * 30.0
+    } else {
+        0.0
+    }
+}
+
+/// 配置区的实际高度：预览与表单左右并排，取两者更高的一边
+fn content_height(count: usize) -> f32 {
+    (ROWS_H + list_height(count)).max(printform::PREVIEW_H)
+}
+
 /// 窗口高度跟着文件数走，单文件时不留下大块空白
 fn window_height(count: usize) -> f32 {
-    // 表单本体（打印机/份数/范围/方向/缩放/按钮）+ 标题栏
-    const FORM: f32 = 378.0;
-    if count > 1 {
-        // 每行 22px，最多露 6 行，再多就在列表内部滚动
-        FORM + 14.0 + (count.min(6) as f32) * 22.0
-    } else {
-        FORM
-    }
+    HEADER_H + content_height(count) + 16.0
 }
 
 /// 打印进度（每帧推进一个文件，和阅读器里的批量打印同一个套路）
@@ -139,6 +151,14 @@ struct PrintWindow {
     form: PrintForm,
     run: Option<Run>,
     report: Option<Report>,
+    /// 预览用的页面缩略图（左栏）
+    preview: printform::Preview,
+    /// 预览当前打开的那份文档，换文件/开打时释放
+    preview_doc: Option<PdfDoc>,
+    /// pdfium 引擎：预览要它，打印也复用它，只加载一次
+    engine: Option<Engine>,
+    engine_tried: bool,
+    engine_error: Option<String>,
     /// 配置阶段持有：保证只有一个打印窗口，并让后来的进程只能排队
     collector: Option<Collector>,
     /// 下次扫队列的时间点
@@ -157,8 +177,45 @@ impl PrintWindow {
             paths,
             run: None,
             report: None,
+            preview: printform::Preview::default(),
+            preview_doc: None,
+            engine: None,
+            engine_tried: false,
+            engine_error: None,
             collector: Some(collector),
             next_scan: Instant::now() + SCAN_INTERVAL,
+        }
+    }
+
+    /// 懒加载 pdfium：预览一打开就要用，失败也不影响后面报错
+    fn ensure_engine(&mut self) {
+        if self.engine.is_some() || self.engine_tried {
+            return;
+        }
+        self.engine_tried = true;
+        match Engine::load() {
+            Ok(engine) => self.engine = Some(engine),
+            Err(err) => self.engine_error = Some(format!("{err:#}")),
+        }
+    }
+
+    /// 预览「这次要打的第一页」——多文件时预览列表里的第一个文件
+    fn ensure_preview(&mut self, ctx: &egui::Context) {
+        let first_page = self.form.first_page(1);
+        let Some(path) = self.paths.first().cloned() else {
+            return;
+        };
+
+        if self.preview_doc.as_ref().map(|doc| doc.path.as_path()) != Some(path.as_path()) {
+            self.preview_doc = None;
+            self.ensure_engine();
+            if let Some(engine) = self.engine.as_ref() {
+                self.preview_doc = engine.open(&path).ok();
+            }
+            self.preview.reset();
+        }
+        if let Some(doc) = self.preview_doc.as_ref() {
+            self.preview.ensure(ctx, doc, first_page);
         }
     }
 
@@ -203,6 +260,8 @@ impl PrintWindow {
         if self.paths.len() != before {
             normalize(&mut self.paths);
             self.form = PrintForm::new(self.paths.len() > 1, 1);
+            self.preview_doc = None;
+            self.preview.reset();
             let height = window_height(self.paths.len());
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(
                 WINDOW_WIDTH, height,
@@ -221,11 +280,18 @@ impl PrintWindow {
         // 开打了就不再收新文件，同时放开互斥量，别挡住下一次打印
         self.collector = None;
         let _ = ctx;
+        // 释放预览打开的文档句柄，别和打印抢文件
+        self.preview_doc = None;
 
-        // pdfium 是进程级单例，这里只为打印把引擎加载一次
-        let (engine, engine_error) = match Engine::load() {
-            Ok(engine) => (Some(engine), None),
-            Err(err) => (None, Some(format!("{err:#}"))),
+        // pdfium 是进程级单例：预览已经加载过就直接复用
+        self.ensure_engine();
+        let engine = self.engine.take();
+        let engine_error = if engine.is_none() {
+            self.engine_error
+                .clone()
+                .or_else(|| Some("pdfium 动态库未加载，无法打开 PDF".to_owned()))
+        } else {
+            None
         };
 
         self.run = Some(Run {
@@ -448,10 +514,26 @@ impl eframe::App for PrintWindow {
                     return;
                 }
 
-                // 配置阶段
-                self.show_file_list(ui);
+                // 配置阶段：左预览、右侧列表 + 表单
+                self.ensure_preview(&ctx);
+                let height = content_height(self.paths.len());
+                let form_height = height - list_height(self.paths.len());
                 let scope = self.scope();
-                match self.form.ui(ui, &scope) {
+                let mut action = FormAction::None;
+                ui.horizontal_top(|ui| {
+                    self.preview.show(
+                        ui,
+                        vec2(printform::PREVIEW_W, height.min(ui.available_height().max(220.0))),
+                    );
+                    ui.add_space(14.0);
+                    ui.vertical(|ui| {
+                        ui.set_width(printform::FORM_W);
+                        self.show_file_list(ui);
+                        action = self.form.ui(ui, &scope, form_height);
+                    });
+                });
+
+                match action {
                     FormAction::Print => self.start(&ctx),
                     FormAction::Cancel => {
                         // 取消时把还没打的文件从队列里丢掉，免得下次突然冒出来

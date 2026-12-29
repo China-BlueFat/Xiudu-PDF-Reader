@@ -18,7 +18,7 @@
 | 全文搜索 | 跨页检索（单次上限 300 条），结果列表点击跳转，当前页命中处黄色高亮 |
 | 夜间反色 | 一键把页面内容反相成黑底白字，画布背景同步变暗（界面始终保持浅色） |
 | 导出 | 工具栏下载图标或 `Ctrl+E`，把当前页导出为 PNG（按页面尺寸 2 倍像素渲染，约 144 DPI） |
-| 打印 | 工具栏打印机图标或 `Ctrl+P`：应用自己的打印页面（不调系统打印对话框）选打印机、份数、页码范围、**方向（自动 / 纵向 / 横向）**与**缩放（适合页面 / 实际大小 / 自定义百分比）**，再逐页光栅化后走 GDI 打印管线输出 |
+| 打印 | 工具栏打印机图标或 `Ctrl+P`：应用自己的打印页面（不调系统打印对话框），**左侧是即将输出的页面预览缩略图**，右侧选打印机、份数、页码范围、**方向（自动 / 纵向 / 横向）**与**缩放（适合页面 / 实际大小 / 自定义百分比）**，再逐页光栅化后走 GDI 打印管线输出 |
 | 批量打印 | **在 Windows 资源管理器里**多选 PDF → 右键「打印」→ 弹出独立的打印窗口，按文件名自然排序逐个输出；不打开阅读器主窗口，也不预览 PDF 内容 |
 | 复制文字 | `Ctrl+C` 或右键画布，复制当前页全部文本 |
 | 记忆 | 记住上次打开的文件、页码与反色设置 |
@@ -44,11 +44,13 @@
 
 ### 单份打印（阅读器内）
 
-`Ctrl+P` 或工具栏打印机图标，应用自己的打印页面会盖在主窗口上，可换打印机、改份数、只印其中几页、选方向与缩放方式：
+`Ctrl+P` 或工具栏打印机图标，应用自己的打印页面会盖在主窗口上：左边预览即将打的那一页，右边换打印机、改份数、只印其中几页、选方向与缩放方式：
 
 ![打印页面](docs/print-dialog.png)
 
-打印表单全部自绘（不用系统 `PrintDlg`），而且**不放任何说明文字**：打印机是自绘下拉框（白底弹层、选中行浅蓝底带对勾、默认打印机标「默认」），份数是圆角输入框，「页面范围 / 方向 / 缩放」是三段式分段控件（选中项**纯白底 + 细边框 + 蓝字**），取消 / 打印靠右下角。
+打印表单全部自绘（不用系统 `PrintDlg`），而且**不放任何说明文字**：打印机是自绘下拉框（白底弹层、选中行浅蓝底带对勾、默认打印机标「默认」），份数是圆角输入框，「页面范围 / 方向 / 缩放」是三段式分段控件（选中项**纯白底 + 细边框 + 蓝字**），取消 / 打印压到预览面板右下角对齐。
+
+左侧预览（`printform::Preview`）取「这次要打的第一页」：范围选「全部」显示第 1 页，选「当前页」跟着阅读器当前页走，选「自定义」跟着起始页码走；页码一变就重新栅格化（`pdfium` 按 560px 宽渲染后转成 egui 纹理），套上纸白底和投影贴在浅灰底板上，效果对齐 WPS 打印 PDF 时的那块预览。
 
 输出效果：
 
@@ -70,7 +72,7 @@
 
 2. 在资源管理器里选中若干个 PDF（`Ctrl` 点选、框选、`Ctrl+A` 都行），右键 →「打印」。
 
-3. 弹出一个 **560px 宽的独立小窗口**（标题「打印 — 咻DO」）：只有文件名列表、打印设置和「取消 / 打印」按钮，不会打开阅读器，也不会渲染任何 PDF 页面。点「打印」后逐个文件输出，全部完成后自动关窗；有失败文件则列出错误并留一个「关闭」按钮。
+3. 弹出一个 **650px 宽的独立小窗口**（标题「打印 — 咻DO」）：左边是第一个文件的页面预览，右边是文件名列表、打印设置和「取消 / 打印」按钮，不会打开阅读器主窗口（预览只栅格化一页缩略图，不进入阅读界面）。点「打印」后逐个文件输出，全部完成后自动关窗；有失败文件则列出错误并留一个「关闭」按钮。
 
 ![批量打印窗口](docs/batch-print.png)
 
@@ -94,7 +96,19 @@ https://fonts.gstatic.com/s/i/short-term/release/materialsymbolsoutlined/<name>/
 
 （Material Symbols Outlined，Apache 2.0；名字与该收藏里的图标一一对应。）取到的 SVG 用一次性的 `resvg` 小工具把 `<path>` 填成白色，栅格化成 96px 透明底 PNG，放进 `assets/icons/`，`include_bytes!` 内嵌进可执行文件。
 
-现有 15 个字形：`folder`（打开）、`folder_open`（闲置，原文件页签用）、`keyboard_arrow_left/right`（翻页）、`remove`/`add`（缩放 ±）、`fit_screen`（适宽）、`open_in_full`（整页）、`view_list`（目录）、`search`、`contrast`（夜间反色）、`file_download`（导出）、`print`、`close`（关闭侧栏）、`picture_as_pdf`（欢迎页文档图标）。这套源里没有 `1:1` 对应的 `1_1`（404），「实际大小」按钮继续走矢量绘制。
+现有 15 个字形：`folder`（打开）、`folder_open`（闲置，原文件页签用）、`keyboard_arrow_left/right`（翻页）、`remove`/`add`（缩放 ±）、`fit_screen`（适宽）、`open_in_full`（整页）、`view_list`（目录）、`search`、`contrast`（夜间反色）、`file_download`（导出）、`print`、`close`（关闭侧栏）、`picture_as_pdf`（欢迎页兜底图标）。这套源里没有 `1:1` 对应的 `1_1`（404），「实际大小」按钮继续走矢量绘制。
+
+### 应用 logo
+
+应用图标是把名字直接画进去的字标：Win11 圆角底板（`#4A9CFA → #0067C0 → #064292` 渐变 + 左上柔光）上压白色「咻DO」，字标下方三道渐隐速度线，取「咻的一下就好了」的意思。字标必须逐字清晰、可复现，所以不用 AI 出图，而是 `tools/make_logo.ps1` 用 `System.Drawing` 直接画（`Microsoft YaHei UI Bold` 画「咻」、`Segoe UI Bold` 画「DO」，拉丁字重复描两遍补笔画厚度）：
+
+```powershell
+pwsh tools/make_logo.ps1 assets/logo-source.png                       # 1024×1024 源图
+pwsh tools/make_icon.ps1 assets/logo-source.png assets/app.ico assets/app-icon.png
+cargo build --release                                                  # build.rs 自动重编图标资源
+```
+
+`assets/app-icon.png`（256px）同时用作窗口/任务栏图标和欢迎页顶部那块 logo（`appicon::texture` 把它缓存成 egui 纹理）。
 
 ## 构建与运行
 
@@ -190,10 +204,10 @@ src/
   main.rs      界面与交互：工具栏、画布、侧栏（目录/搜索）、状态栏、单份打印页面、快捷键
   theme.rs     Windows 11 浅色主题：配色、排版、图标按钮、圆角输入框、矢量图标兜底
   icons.rs     内嵌 PNG 图标素材 + 纹理缓存（白字形按需着色）
-  appicon.rs   应用图标（256px PNG）→ 窗口图标，主窗口与打印窗口共用
+  appicon.rs   应用图标（256px PNG）→ 窗口图标 + 欢迎页 logo 纹理，主窗口与打印窗口共用
   engine.rs    pdfium 封装：库加载、文档打开、页面栅格化、文本与书签、搜索命中矩形
   print.rs     打印：Win32/GDI 逐页输出 + DEVMODE 方向、缩放策略（其他平台返回不支持）
-  printform.rs 打印表单：自绘打印机下拉、份数、范围、方向、缩放与按钮（无说明文字，纯表单）
+  printform.rs 打印表单：左侧页面预览（Preview）+ 自绘打印机下拉、份数、范围、方向、缩放与按钮（无说明文字）
   printwin.rs  独立打印窗口（--print）：队列汇总、互斥量、逐文件输出、自动关窗
   shell.rs     资源管理器右键动词的注册/卸载/查询（HKCU 静态动词）
   prefs.rs     偏好持久化（%APPDATA%\rust-pdf-reader\prefs.txt，key<TAB>value）
@@ -204,11 +218,13 @@ shell-ext/     实验：Win11 一级菜单用的 IExplorerCommand COM 外壳扩�
 assets/
   icons/       内嵌的 15 个 Material Symbols 字形（96px 白色 PNG）
   app.ico      应用图标（16/20/24/32/40/48/64/128/256 多尺寸）
-  app-icon.png 256px 版，运行时窗口图标
+  app-icon.png 256px 版，运行时窗口图标 + 欢迎页 logo
+  logo-source.png 1024×1024 图标源图（make_logo.ps1 生成）
 tests/
   sample.pdf   3 页、带 3 级书签的测试文档（tools/make_sample_pdf.py 生成）
 tools/
   make_sample_pdf.py  手工拼装最小 PDF，用于验证书签/翻页/搜索
+  make_logo.ps1       画「咻DO」字标图标源图（1024px，纯 System.Drawing）
   make_icon.ps1       源图 → 多尺寸 app.ico + 256px PNG（纯 System.Drawing，无外部依赖）
 docs/          界面与打印截图
 pdfium/        运行时动态库

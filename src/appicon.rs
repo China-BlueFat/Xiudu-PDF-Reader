@@ -23,3 +23,20 @@ pub fn apply(builder: eframe::egui::ViewportBuilder) -> eframe::egui::ViewportBu
         None => builder,
     }
 }
+
+/// 把同一份 logo 做成纹理，供欢迎页等界面内绘制使用（只做一次，之后复用）。
+pub fn texture(ctx: &eframe::egui::Context) -> Option<eframe::egui::TextureHandle> {
+    let id = eframe::egui::Id::new("app-icon-texture");
+    if let Some(handle) = ctx.data(|data| data.get_temp::<eframe::egui::TextureHandle>(id)) {
+        return Some(handle);
+    }
+
+    let data = icon()?;
+    let image = eframe::egui::ColorImage::from_rgba_unmultiplied(
+        [data.width as usize, data.height as usize],
+        &data.rgba,
+    );
+    let handle = ctx.load_texture("app-icon", image, eframe::egui::TextureOptions::LINEAR);
+    ctx.data_mut(|data| data.insert_temp(id, handle.clone()));
+    Some(handle)
+}

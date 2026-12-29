@@ -34,6 +34,113 @@ pub struct FormScope {
     pub batch: bool,
 }
 
+/// 预览图的渲染宽度（像素）：比显示尺寸大一截，高 DPI 下依然清晰
+const PREVIEW_RENDER_PX: f32 = 560.0;
+/// 预览区底板颜色
+const PREVIEW_BG: Color32 = Color32::from_rgb(0xF2, 0xF2, 0xF2);
+/// 预览面板宽度（printwin 与阅读器模态共用）
+pub const PREVIEW_W: f32 = 236.0;
+/// 预览面板高度：单文件时的基准高度，多文件窗口会被文件列表撑高
+pub const PREVIEW_H: f32 = 300.0;
+/// 表单列宽度（字段名 62 + 下拉 300）
+pub const FORM_W: f32 = 366.0;
+
+/// 打印页左侧的页面预览：把「这次要打的第一页」栅格化成缩略图，
+/// 套上纸白底和投影，效果对齐 WPS 打印 PDF 时的那块预览。
+pub struct Preview {
+    texture: Option<egui::TextureHandle>,
+    /// 页面尺寸（pt），用来让纸张保持原有比例
+    page: egui::Vec2,
+    /// 当前预览的（文件，0 基页码），用来判断要不要重新渲染
+    key: Option<(std::path::PathBuf, usize)>,
+}
+
+impl Default for Preview {
+    fn default() -> Self {
+        Self {
+            texture: None,
+            page: vec2(595.0, 842.0),
+            key: None,
+        }
+    }
+}
+
+impl Preview {
+    /// 预览已经跟不上表单了（换了文件、换了起始页）就重新渲染一页
+    pub fn ensure(&mut self, ctx: &egui::Context, doc: &crate::engine::PdfDoc, page_index: usize) {
+        let index = page_index.min(doc.page_count.saturating_sub(1));
+        let key = (doc.path.clone(), index);
+        if self.key.as_ref() == Some(&key) {
+            return;
+        }
+
+        let (width, height) = doc.page_size(index);
+        self.page = vec2(width.max(1.0), height.max(1.0));
+
+        match doc.render(index, [PREVIEW_RENDER_PX, PREVIEW_RENDER_PX]) {
+            Ok(rendered) => {
+                let image = egui::ColorImage::from_rgba_unmultiplied(
+                    [rendered.width_px, rendered.height_px],
+                    &rendered.rgba,
+                );
+                self.texture = Some(ctx.load_texture(
+                    format!("print-preview:{}:{}", doc.path.display(), index),
+                    image,
+                    egui::TextureOptions::LINEAR,
+                ));
+            }
+            Err(_) => {
+                // 渲染不出来就留一块空底板，不弹错误——打印页只放操作项
+                self.texture = None;
+            }
+        }
+        // 渲染失败也记下 key，避免每帧重试把界面卡住
+        self.key = Some(key);
+    }
+
+    /// 丢掉缓存：每次重新打开打印页都重新取一页
+    pub fn reset(&mut self) {
+        self.key = None;
+    }
+
+
+    /// 画预览面板，`size` 由调用方决定（要和右侧表单同高）
+    pub fn show(&self, ui: &mut egui::Ui, size: egui::Vec2) {
+        let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+        let painter = ui.painter();
+        painter.rect(
+            rect,
+            CornerRadius::same(8),
+            PREVIEW_BG,
+            Stroke::NONE,
+            StrokeKind::Inside,
+        );
+
+        let Some(texture) = &self.texture else {
+            return;
+        };
+
+        let area = rect.shrink(14.0);
+        if area.width() < 8.0 || area.height() < 8.0 {
+            return;
+        }
+        let scale = (area.width() / self.page.x).min(area.height() / self.page.y);
+        let paper = egui::Rect::from_center_size(
+            area.center(),
+            vec2(self.page.x * scale, self.page.y * scale),
+        );
+
+        theme::paint_page_shadow(painter, paper);
+        painter.rect_filled(paper, CornerRadius::same(2), SURFACE);
+        painter.image(
+            texture.id(),
+            paper,
+            egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+            Color32::WHITE,
+        );
+    }
+}
+
 pub struct PrintForm {
     pub printers: Vec<String>,
     pub printer: String,
@@ -125,10 +232,28 @@ impl PrintForm {
         }
     }
 
-    /// 画表单（不含标题/副标题），返回用户点了哪个按钮
-    pub fn ui(&mut self, ui: &mut egui::Ui, scope: &FormScope) -> FormAction {
+    /// 这次打印的第一页（0 基），用来决定预览显示哪一页
+    pub fn first_page(&self, current_page: usize) -> usize {
+        match self.range {
+            RangeMode::All => 0,
+            RangeMode::CurrentPage => current_page.saturating_sub(1),
+            RangeMode::Custom => self
+                .from
+                .trim()
+                .parse::<usize>()
+                .unwrap_or(1)
+                .max(1)
+                .saturating_sub(1),
+        }
+    }
+
+    /// 画表单（不含标题/副标题），返回用户点了哪个按钮。
+    ///
+    /// min_height 是这一列的目标高度（= 旁边预览面板的高度），按钮会压到它的底部。
+    pub fn ui(&mut self, ui: &mut egui::Ui, scope: &FormScope, min_height: f32) -> FormAction {
         let batch_mode = scope.batch;
         let mut action = FormAction::None;
+        let top = ui.cursor().top();
 
         // 固定宽度的左对齐字段名，各行才能对齐成一条线
         let field_label = |ui: &mut egui::Ui, text: &str| {
@@ -256,9 +381,16 @@ impl PrintForm {
 
         ui.add_space(10.0);
         ui.separator();
+        // 把「取消 / 打印」压到内容底部：先吃掉右侧列剩下的高度，
+        // 这样单文件（内容比预览矮）时按钮和预览图底边对齐，不会浮在中间
+        let rest = min_height - (ui.cursor().top() - top) - 34.0;
+        if rest > 0.0 {
+            ui.add_space(rest);
+        }
         ui.add_space(8.0);
-        // 右对齐的「取消 / 打印」：用从右往左的布局，不再靠算 remaining 宽度，窄窗口也不会被切
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        // 右对齐的「取消 / 打印」：从右往左排，顶到上面算好的位置（垂直用 Min，
+        // 否则 egui 会把按钮在这片剩余高度里垂直居中，位置就飘了）
+        ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
             if theme::primary_button(ui, "打印").clicked() {
                 action = FormAction::Print;
             }
