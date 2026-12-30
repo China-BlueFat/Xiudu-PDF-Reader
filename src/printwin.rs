@@ -527,7 +527,7 @@ impl PrintWindow {
                         if theme::primary_button(ui, "打印").clicked() {
                             action = FormAction::Print;
                         }
-                        ui.add_space(4.0);
+                        ui.add_space(10.0);
                         if theme::secondary_button(ui, "取消").clicked() {
                             action = FormAction::Cancel;
                         }

@@ -357,22 +357,26 @@ impl PrintForm {
     pub fn ui(&mut self, ui: &mut egui::Ui, scope: &FormScope) {
         let batch_mode = scope.batch;
         let top = ui.cursor().top();
+        // 外层两栏布局把 item_spacing 归零了，这里恢复字段之间的呼吸感
+        ui.spacing_mut().item_spacing.x = 6.0;
 
-        // 固定宽度的左对齐字段名，各行才能对齐成一条线
+        // 固定宽度的左对齐字段名，各行才能对齐成一条线；后面再留 LABEL_GAP 的空白，
+        // 让选项按钮离标题有一点间隙（原来 62 宽刚好顶到「页面范围」的字尾，看着挤）
         let field_label = |ui: &mut egui::Ui, text: &str| {
             ui.allocate_ui_with_layout(
-                vec2(62.0, 30.0),
+                vec2(LABEL_W, 30.0),
                 Layout::left_to_right(Align::Center),
                 |ui| {
                     ui.label(egui::RichText::new(text).size(13.0));
                 },
             );
+            ui.add_space(LABEL_GAP);
         };
 
         // 打印机：自绘下拉框（默认 ComboBox 在浅色主题里太「毛坯」）
         ui.horizontal(|ui| {
             field_label(ui, "打印机");
-            self.printer_picker(ui, 300.0);
+            self.printer_picker(ui, 292.0);
         });
 
         // 份数
@@ -414,7 +418,7 @@ impl PrintForm {
         });
         if self.range == RangeMode::Custom {
             ui.horizontal(|ui| {
-                ui.add_space(62.0);
+                ui.add_space(LABEL_W + LABEL_GAP);
                 ui.label(egui::RichText::new("第").size(13.0));
                 theme::field(ui, 46.0, |ui| {
                     ui.add(
@@ -463,8 +467,11 @@ impl PrintForm {
                 ],
                 &mut self.scale,
             );
-            if self.scale == Scale::Custom {
-                ui.add_space(4.0);
+        });
+        // 自定义缩放：百分比另起一行，免得三段按钮 + 输入框在 366 宽的表单列里挤出来
+        if self.scale == Scale::Custom {
+            ui.horizontal(|ui| {
+                ui.add_space(LABEL_W + LABEL_GAP);
                 theme::field(ui, 52.0, |ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.percent)
@@ -474,8 +481,8 @@ impl PrintForm {
                     );
                 });
                 ui.label(egui::RichText::new("%").size(12.0).color(TEXT_WEAK));
-            }
-        });
+            });
+        }
 
         // 色彩：只有彩色打印机才给这一项，黑白机不摆一条废选项
         if self.color_supported {
@@ -660,8 +667,13 @@ fn truncate(text: &str, max_chars: usize) -> String {
 /// 表单六个字段行 + 分隔线的基准高度：
 /// 开窗时先按它算初始尺寸，之后每帧用 [`PrintForm::natural_height`] 的实测值校正
 pub const BASE_ROWS_H: f32 = 192.0;
-/// 多一行选项（色彩、自定义范围）大约多出来的高度
+/// 多一行选项（色彩、自定义范围、自定义缩放的百分比）大约多出来的高度
 pub const EXTRA_ROW_H: f32 = 32.0;
+
+/// 字段名列宽（刚好放得下最长的「页面范围」）
+const LABEL_W: f32 = 56.0;
+/// 字段名与右侧控件之间的空白
+const LABEL_GAP: f32 = 10.0;
 
 /// 分段控件：浅灰轨道里一排小按钮，选中项**纯白底** + 细边框 + 蓝字
 fn segmented<T: Copy + PartialEq>(ui: &mut egui::Ui, options: &[(T, &str)], current: &mut T) {
