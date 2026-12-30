@@ -1,0 +1,10 @@
+#!/bin/sh
+# 提交前自动升版本号：改到源码/资源时 minor +1，纯文档提交不动。
+# 想跳过这一次：git commit --no-verify（版本号就保持不变）
+#
+# 需要先在本机启用一次（新克隆的仓库也要做）：
+#   git config core.hooksPath .githooks
+set -e
+
+cd "$(git rev-parse --show-toplevel)"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "tools\\bump-version.ps1"

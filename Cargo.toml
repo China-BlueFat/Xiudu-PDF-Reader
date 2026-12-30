@@ -2,7 +2,7 @@
 name = "rust-pdf-reader"
 version = "1.0.0"
 edition = "2024"
-description = "基于 Rust + egui + pdfium 的桌面 PDF 阅读器"
+description = "鍩轰簬 Rust + egui + pdfium 鐨勬闈?PDF 闃呰鍣?
 
 [dependencies]
 anyhow = "1"
@@ -14,26 +14,22 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 pdfium-render = "0.9"
 rfd = "0.18"
 
-# 打印：Win32 打印子系统里枚举打印机，再用 GDI 把每一页贴到打印机 DC 上
-# （打印页面是本程序自己用 egui 画的，不再调用系统 PrintDlgW 对话框）
+# 鎵撳嵃锛歐in32 鎵撳嵃瀛愮郴缁熼噷鏋氫妇鎵撳嵃鏈猴紝鍐嶇敤 GDI 鎶婃瘡涓€椤佃创鍒版墦鍗版満 DC 涓?# 锛堟墦鍗伴〉闈㈡槸鏈▼搴忚嚜宸辩敤 egui 鐢荤殑锛屼笉鍐嶈皟鐢ㄧ郴缁?PrintDlgW 瀵硅瘽妗嗭級
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Printing",
     "Win32_UI_WindowsAndMessaging",
-    # 文件关联改完让资源管理器立刻重读图标（SHChangeNotify）
-    "Win32_UI_Shell",
+    # 鏂囦欢鍏宠仈鏀瑰畬璁╄祫婧愮鐞嗗櫒绔嬪埢閲嶈鍥炬爣锛圫HChangeNotify锛?    "Win32_UI_Shell",
     "Win32_Storage_Xps",
     "Win32_System_Memory",
-    # 发布版没有控制台，诊断命令要用 AttachConsole/AllocConsole + CONOUT$ 找回回显
+    # 鍙戝竷鐗堟病鏈夋帶鍒跺彴锛岃瘖鏂懡浠よ鐢?AttachConsole/AllocConsole + CONOUT$ 鎵惧洖鍥炴樉
     "Win32_System_Console",
     "Win32_Storage_FileSystem",
-    # 资源管理器右键菜单：写 HKCU 注册表
-    "Win32_System_Registry",
+    # 璧勬簮绠＄悊鍣ㄥ彸閿彍鍗曪細鍐?HKCU 娉ㄥ唽琛?    "Win32_System_Registry",
     "Win32_Security",
-    # 多选打印的进程汇总：命名互斥量
-    "Win32_System_Threading",
+    # 澶氶€夋墦鍗扮殑杩涚▼姹囨€伙細鍛藉悕浜掓枼閲?    "Win32_System_Threading",
 ] }
 
 [profile.release]
@@ -42,7 +38,7 @@ lto = "thin"
 strip = true
 
 [profile.dev]
-# 渲染热点集中在少数函数上，dev 构建也开一点优化，避免翻页明显卡顿
+# 娓叉煋鐑偣闆嗕腑鍦ㄥ皯鏁板嚱鏁颁笂锛宒ev 鏋勫缓涔熷紑涓€鐐逛紭鍖栵紝閬垮厤缈婚〉鏄庢樉鍗￠】
 opt-level = 1
 
 [profile.dev.package."*"]

@@ -1,0 +1,102 @@
+name: 构建并发布
+
+# 每次推到 main：
+#   1. 从 Cargo.toml 读版本号（版本号由本地 pre-commit 钩子自动升，CI 只负责读）
+#   2. 该版本对应的 tag 还不存在 -> 编译 release、打安装包、发 Release
+#   3. tag 已存在（这次提交没动源码，版本号没变）-> 直接跳过，不重复发版
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 读取版本号
+        id: ver
+        shell: pwsh
+        run: |
+          $match = Select-String -Path Cargo.toml -Pattern '^version = "(.+)"' | Select-Object -First 1
+          if (-not $match) { throw "Cargo.toml 里没找到版本号" }
+          $version = $match.Matches[0].Groups[1].Value
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "tag=v$version" >> $env:GITHUB_OUTPUT
+          Write-Host "本次版本：v$version"
+
+      - name: 检查 tag 是否已经发布
+        id: check
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.ver.outputs.tag }}"
+          $existing = git ls-remote --tags origin "refs/tags/$tag"
+          if ($existing) {
+            Write-Host "标签 $tag 已存在，本次跳过构建与发布"
+            "skip=true" >> $env:GITHUB_OUTPUT
+          } else {
+            "skip=false" >> $env:GITHUB_OUTPUT
+          }
+
+      - name: 安装 Rust
+        if: steps.check.outputs.skip == 'false'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: 缓存 cargo
+        if: steps.check.outputs.skip == 'false'
+        uses: Swatinem/rust-cache@v2
+
+      - name: 编译发布版
+        if: steps.check.outputs.skip == 'false'
+        run: cargo build --release --locked
+
+      - name: 安装 Inno Setup
+        if: steps.check.outputs.skip == 'false'
+        run: choco install innosetup --yes --no-progress
+
+      - name: 打包安装程序
+        if: steps.check.outputs.skip == 'false'
+        shell: pwsh
+        run: |
+          $iscc = @(
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "$env:ProgramFiles\Inno Setup 6\ISCC.exe"
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) { throw "找不到 ISCC.exe" }
+          & $iscc "installer\xiudo.iss" "/DAppVersion=${{ steps.ver.outputs.version }}"
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup 编译失败" }
+          Get-ChildItem dist\*.exe | ForEach-Object {
+            "{0}  {1:N2} MB" -f $_.Name, ($_.Length / 1MB)
+          }
+
+      - name: 发布 Release
+        if: steps.check.outputs.skip == 'false'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.tag }}
+          name: 咻DO ${{ steps.ver.outputs.version }}
+          body: |
+            Windows x64 版本（需要 64 位 Windows 10/11；`pdfium.dll` 只有 64 位，32 位系统跑不了）。
+
+            **安装**：下载 `咻DO-${{ steps.ver.outputs.version }}-x64-安装包.exe`，装到 `C:\Program Files\咻DO`。
+            装完在「设置 → 默认应用」里把咻DO 点成默认 PDF 阅读器即可（系统不允许程序代写这个选择）。
+
+            **便携**：`rust-pdf-reader.exe` 是免安装主程序，但必须和 `pdfium.dll` 放在同一目录才能打开 PDF。
+
+            资源管理器里多选 PDF → 右键「打印」（在「显示更多选项」里），按文件名顺序批量输出。
+          files: |
+            dist/*.exe
+            target/release/rust-pdf-reader.exe
+          fail_on_unmatched_files: true

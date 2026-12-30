@@ -237,6 +237,31 @@ cargo build --release
 
 > 最后那一步「把咻DO 设为默认 PDF 打开程序」只能用户自己点：`UserChoice` 带扩展名哈希签名，任何程序（包括安装器）都写不进去。卸载时 `--uninstall-shell` 清用户级关联，`[Code]` 再清机器级关联和可能残留的 `UserChoice`。
 
+## 版本号与自动发布
+
+版本号只有 `major.minor.patch` 三段，规则是**自动升 minor、手工管 major**：
+
+| 场景 | 结果 |
+| --- | --- |
+| 提交里动到 `src/`、`assets/`、`installer/`、`tools/`、`build.rs`、`Cargo.toml` | minor +1，patch 归零（1.0.0 → 1.1.0） |
+| 只动 `README.md`、`docs/`、`.gitignore`、`.github/` | 版本号保持不变 |
+| 想升大版本 | 自己改 `Cargo.toml` 的 `version`（比如 1.x → 2.0.0），钩子不会碰 major |
+
+钩子在 `.githooks/pre-commit`，具体逻辑在 `tools/bump-version.ps1`，一次提交会把三个地方同步改掉：`Cargo.toml`（package.version）、`Cargo.lock`（本项目条目）、`installer/xiudo.iss`（`AppVersion`）。新克隆仓库要启用一次：
+
+```powershell
+git config core.hooksPath .githooks
+```
+
+偶尔想让某次提交不动版本（例如纯文档也想跳过判断、或临时补救）：`git commit --no-verify`。
+
+发布是 CI 干的活，在 `.github/workflows/release.yml`：推到 `main` 后从 `Cargo.toml` 读版本号，**该 tag 还不存在**就编译 release、用 Inno Setup 打安装包、以 `v<version>` 发 GitHub Release（附安装包和便携 exe）；tag 已存在说明这次提交没动源码，直接跳过，不会重复发版。工作流里也可以手动 `workflow_dispatch`。
+
+```powershell
+pwsh tools/bump-version.ps1          # 手动按暂存区判断要不要升
+pwsh tools/bump-version.ps1 -Force   # 强制升一级
+```
+
 ## 快捷键
 
 | 按键 | 作用 |
@@ -283,6 +308,10 @@ assets/
 installer/
   xiudo.iss             Inno Setup 安装包脚本（装到 Program Files，写关联与默认程序声明）
   ChineseSimplified.isl 简体中文界面语言文件（社区翻译）
+.githooks/
+  pre-commit            提交前自动升 minor 版本（配合 git config core.hooksPath .githooks）
+.github/workflows/
+  release.yml           推到 main 时编译 + 打安装包 + 发 Release（tag 已存在则跳过）
 tests/
   sample.pdf   3 页、带 3 级书签的测试文档（tools/make_sample_pdf.py 生成）
 tools/
@@ -290,6 +319,7 @@ tools/
   make_icon.ps1       源图 → 多尺寸 app.ico + 256px PNG（纯 System.Drawing，无外部依赖）
   gen-proicons.mjs    ProIcons 的 ESM 模块 → 白色 SVG（assets/icons-svg/）
   svg2png.mjs         SVG → 128px 白色 PNG（assets/icons/，依赖 @resvg/resvg-js）
+  bump-version.ps1    提交前自动升 minor 版本（同步 Cargo.toml / Cargo.lock / 安装包脚本）
   make_logo.ps1       旧的「咻DO」字标绘制脚本（已被红色 PDF 图标取代，留档）
 docs/          界面与打印截图
 dist/          安装包产物（gitignore，不入库）
