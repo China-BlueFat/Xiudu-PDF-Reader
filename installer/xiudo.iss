@@ -18,7 +18,7 @@
 ; 版本号由 tools/bump-version.ps1 跟着提交一起维护；
 ; CI 里还会用 ISCC /DAppVersion=x.y.z 覆盖，所以这里写成可覆盖的形式
 #ifndef AppVersion
-  #define AppVersion "1.0.0"
+  #define AppVersion "1.1.0"
 #endif
 #define AppPublisher "罗中苑"
 #define AppExeName "咻DO.exe"
