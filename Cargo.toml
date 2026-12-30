@@ -22,6 +22,8 @@ windows-sys = { version = "0.61", features = [
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Printing",
     "Win32_UI_WindowsAndMessaging",
+    # 文件关联改完让资源管理器立刻重读图标（SHChangeNotify）
+    "Win32_UI_Shell",
     "Win32_Storage_Xps",
     "Win32_System_Memory",
     # 资源管理器右键菜单：写 HKCU 注册表

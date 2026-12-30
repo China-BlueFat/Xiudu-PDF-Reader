@@ -24,10 +24,10 @@ pub const TEXT_DISABLED: Color32 = Color32::from_rgb(0xAC, 0xAC, 0xAC);
 /// 分隔线 / 控件描边
 pub const DIVIDER: Color32 = Color32::from_rgb(0xE2, 0xE2, 0xE2);
 
-/// 系统强调色
-pub const ACCENT: Color32 = Color32::from_rgb(0x00, 0x67, 0xC0);
+/// 强调色：整套界面走黑白灰，强调就是纯黑
+pub const ACCENT: Color32 = Color32::from_rgb(0x1A, 0x1A, 0x1A);
 /// 强调色的浅底（选中态）
-pub const ACCENT_SOFT: Color32 = Color32::from_rgb(0xE6, 0xF1, 0xFB);
+pub const ACCENT_SOFT: Color32 = Color32::from_rgb(0xE9, 0xE9, 0xE9);
 /// 输入框底色
 pub const FIELD_BG: Color32 = Color32::from_rgb(0xF7, 0xF7, 0xF7);
 
@@ -464,7 +464,7 @@ fn paint_button(
     response
 }
 
-/// 主按钮：强调色实心，用于欢迎页、打印窗口的「打印」
+/// 主按钮：黑白主题下是纯黑实心，用于欢迎页、打印窗口的「打印」
 pub fn primary_button(ui: &mut Ui, text: &str) -> Response {
     primary_button_sized(ui, text, vec2(140.0, 34.0))
 }
@@ -476,8 +476,8 @@ pub fn primary_button_sized(ui: &mut Ui, text: &str, size: Vec2) -> Response {
         text,
         size,
         ACCENT,
-        Color32::from_rgb(0x00, 0x5A, 0xA8),
-        Color32::from_rgb(0x00, 0x4C, 0x8F),
+        Color32::from_rgb(0x3A, 0x3A, 0x3A),
+        Color32::from_rgb(0x00, 0x00, 0x00),
         Stroke::NONE,
         Color32::WHITE,
     )

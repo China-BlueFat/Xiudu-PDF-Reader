@@ -6,12 +6,14 @@
 //! - 本文件：egui 界面与交互（工具栏、目录/搜索侧栏、画布绘制、快捷键）
 
 mod appicon;
+mod assoc;
 mod engine;
 mod icons;
 mod prefs;
 mod print;
 mod printform;
 mod printwin;
+mod reg;
 mod shell;
 mod theme;
 
@@ -64,7 +66,7 @@ fn main() -> eframe::Result {
         return Ok(());
     }
 
-    // 注册 / 注销资源管理器右键菜单
+    // 注册 / 注销资源管理器右键菜单 + PDF 文件关联
     match args.get(1).map(String::as_str) {
         Some("--install-shell") => {
             match shell::install() {
@@ -72,13 +74,47 @@ fn main() -> eframe::Result {
                     println!("已注册右键菜单「{}」", shell::MENU_LABEL);
                     println!("命令行：{command}");
                     println!(
-                        "注册状态：{}",
+                        "菜单状态：{}",
                         if shell::is_installed() { "已生效" } else { "未写入" }
                     );
                     println!("在资源管理器里选中多个 PDF → 右键 → 「打印」");
                 }
                 Err(err) => {
-                    eprintln!("注册失败：{err:#}");
+                    eprintln!("注册菜单失败：{err:#}");
+                    std::process::exit(1);
+                }
+            }
+            match assoc::install() {
+                Ok(report) => {
+                    println!();
+                    println!("已把「{}」登记为 .pdf 的打开方式", assoc::APP_NAME);
+                    println!("打开命令：{}", report.command);
+                    println!("文件图标：{}", report.icon.display());
+                    println!(
+                        "应用条目：{}",
+                        if report.app_ready { "已写入" } else { "有写入失败，看上面的错误" }
+                    );
+                    println!(
+                        "打开方式候选：{}",
+                        if report.open_with { "已写入" } else { "未写入" }
+                    );
+                    if !report.progid_command {
+                        println!(
+                            "（本机安全策略拦了 Classes\\{}\\shell\\open\\command，已改用应用条目，不影响使用）",
+                            assoc::PROG_ID
+                        );
+                    }
+                    println!(
+                        "关联状态：{}",
+                        if assoc::is_installed() { "已生效" } else { "未写入" }
+                    );
+                    println!(
+                        "要变成默认程序：右键任意 PDF → 打开方式 → 选「{}」（一次即可，图标会一起变成新图标）",
+                        assoc::APP_NAME
+                    );
+                }
+                Err(err) => {
+                    eprintln!("注册文件关联失败：{err:#}");
                     std::process::exit(1);
                 }
             }
@@ -88,7 +124,14 @@ fn main() -> eframe::Result {
             match shell::uninstall() {
                 Ok(()) => println!("已移除右键菜单「{}」", shell::MENU_LABEL),
                 Err(err) => {
-                    eprintln!("移除失败：{err:#}");
+                    eprintln!("移除菜单失败：{err:#}");
+                    std::process::exit(1);
+                }
+            }
+            match assoc::uninstall() {
+                Ok(()) => println!("已撤销 .pdf 的文件关联（图标随之还原）"),
+                Err(err) => {
+                    eprintln!("撤销文件关联失败：{err:#}");
                     std::process::exit(1);
                 }
             }

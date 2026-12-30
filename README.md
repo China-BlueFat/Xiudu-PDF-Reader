@@ -24,7 +24,7 @@
 | 记忆 | 记住上次打开的文件、页码与反色设置 |
 | 命令行自检 | `--render` 无界面渲染单页为 PNG；`--info` 打印页数、页面尺寸、书签与搜索命中 |
 
-界面采用 Windows 11 浅色配色（画布 `#ECECEC`、面板纯白、强调色 `#0067C0`），按钮一律是 30×30 图标按钮（只有文字型控件保留文字，如页码框与「1:1」），带圆角悬停/按下/选中三态。
+界面采用 Windows 11 浅色**黑白灰**配色（画布 `#ECECEC`、面板纯白、强调色就是纯黑 `#1A1A1A`、选中浅底 `#E9E9E9`），按钮一律是 30×30 图标按钮（只有文字型控件保留文字，如页码框与「1:1」），带圆角悬停/按下/选中三态。
 
 欢迎页：
 
@@ -48,7 +48,7 @@
 
 ![打印窗口](docs/print-dialog.png)
 
-打印表单全部自绘（不用系统 `PrintDlg`），而且**不放任何说明文字**：打印机是自绘下拉框（白底弹层、选中行浅蓝底带对勾、默认打印机标「默认」），份数是圆角输入框，「页面范围 / 方向 / 缩放 / 色彩」是三段式分段控件（选中项**纯白底 + 细边框 + 蓝字**），「取消 / 打印」是**窗口底部单独一条按钮栏**里的两个按钮（右对齐，和 Windows 对话框一个位置），文字由 `theme::paint_button` 直接按矩形中心画，所以不管外面是什么布局都不会跑偏（`egui::Button` 在 `right_to_left` 布局里会把文字顶到角上）。
+打印表单全部自绘（不用系统 `PrintDlg`），而且**不放任何说明文字**：打印机是自绘下拉框（白底弹层、选中行浅灰底带对勾、默认打印机标「默认」），份数是圆角输入框，「页面范围 / 方向 / 缩放 / 色彩」是三段式分段控件（选中项**纯白底 + 细边框 + 黑字**），「取消 / 打印」是**窗口底部单独一条按钮栏**里的两个按钮（右对齐，和 Windows 对话框一个位置），文字由 `theme::paint_button` 直接按矩形中心画，所以不管外面是什么布局都不会跑偏（`egui::Button` 在 `right_to_left` 布局里会把文字顶到角上）。
 
 窗口可以拖动缩放：左边预览吃掉剩余宽度和全部高度，右边表单列固定 366 宽，文件列表按可用高度最多露 14 行；窗口拖得比内容还小时整块内容可滚动，按钮条钉在窗口底部不会丢。开窗时的高度仍按内容算（`PrintForm::natural_height()` 量出字段区真实高度，多一条「色彩」或展开「自定义」页码范围时自动长高），但**用户手动拖过窗口之后就不再自动改尺寸**，布局跟着他的手走。
 
@@ -74,6 +74,8 @@
 
    卸载用 `--uninstall-shell`。注册后若资源管理器还没刷新菜单，重启一次 `explorer.exe` 或注销重登。
 
+   这条命令顺手把 **`.pdf` 的打开方式和文件图标**一起注册好（见下面「文件关联与图标」）。
+
 2. 在资源管理器里选中若干个 PDF（`Ctrl` 点选、框选、`Ctrl+A` 都行），右键 →「打印」。
 
 3. 弹出一个 **650px 宽的独立小窗口**（标题「打印 — 咻DO」，可自由拖动缩放）：左边是第一个文件的页面预览（和单份打印是同一块预览、同一套设置联动），右边是文件名列表 + 打印设置，底部是「取消 / 打印」，不会打开阅读器主窗口（预览只栅格化一页缩略图，不进入阅读界面）。点「打印」后逐个文件输出，全部完成后自动关窗；有失败文件则列出错误并留一个「关闭」按钮。
@@ -81,6 +83,26 @@
 ![批量打印窗口](docs/batch-print.png)
 
 排序按文件名的自然序：`第2章` 排在 `第10章` 前面，`附录A` 这类文本名排最后（数字段按数值比较，不是纯字典序）。
+
+### 文件关联与图标
+
+`--install-shell` 除了右键菜单，还会把咻DO 登记成 `.pdf` 的打开方式，并把 `.pdf` 的文件图标换成专属图标（`assets/pdf-file.ico`，9 个尺寸 16–256，运行时落到 `%LOCALAPPDATA%\rust-pdf-reader\pdf-file.ico`）。**程序自己的图标不变**，还是那个「咻DO」字标。
+
+写的位置（都在 `HKCU`，不需要管理员）：
+
+| 注册表 | 作用 |
+| --- | --- |
+| `Software\Classes\Applications\rust-pdf-reader.exe` | 应用条目：`FriendlyAppName`「咻DO」、`SupportedTypes=.pdf`、`DefaultIcon`、`shell\open\command` |
+| `Software\Classes\Xiudu.Pdf\DefaultIcon` | ProgID 的图标，`.pdf` 设成默认后显示的就是它 |
+| `Software\Classes\.pdf\OpenWithProgids` | 「打开方式」候选 |
+| `Software\Xiudu.Pdf\Capabilities` + `Software\RegisteredApplications` | 「设置 → 默认应用」里能按文件类型选咻DO |
+
+两点实机踩到的限制：
+
+- **本机会拦 `Classes\<ProgID>\shell\open\command`**（错误码 5，安全软件/策略保护，`reg add` 也写不进去），但 `Classes\Applications\<exe>\shell\open\command` 放行 —— 所以真正负责启动的是应用条目，ProgID 只负责类型名和图标。`src/reg.rs` 写值先按「写值 + 建子键」申请权限，被拒再退到只写值，这样系统托管的 `.pdf\OpenWithProgids` 也能写进去。
+- **「默认程序」没法由程序硬写**：Windows 的 `UserChoice` 带哈希校验，绕过会被系统重置。所以第一次要在资源管理器里右键任意 PDF →「打开方式」→ 选「咻DO」（或到「设置 → 默认应用」按文件类型选），之后双击就默认用它，图标也一起变成新图标。
+
+被策略拦下的那条命令不影响使用，安装输出里会说明；要彻底干净可以跑 `--uninstall-shell`。
 
 **多选是怎么被合并成一个窗口的**：Windows 对「Player」型多选动词通常为每个文件各起一个进程（部分系统会一次传全部路径，两种都兜）。每个进程先把收到的路径写进队列文件
 
@@ -242,13 +264,13 @@ pdfium/        运行时动态库
 - **翻页手感**：滚轮先平移，滚出边界后才累积到 60 单位阈值并翻页，配 220ms 冷却，防止一次滚动连翻多页。
 - **搜索高亮**：pdfium 返回每处命中在页面上的矩形列表（PDF pt 坐标，原点左下），按当前 `image_rect` 与缩放换算成屏幕矩形绘制；跨行命中会有多个矩形。
 - **夜间反色**：对渲染出的 RGBA 做 255−通道 反相（保留 alpha），比叠一层滤镜更干净，也不影响搜索高亮层；只作用于页面与画布，界面本身是固定的浅色。
-- **图标与主题**：`src/icons.rs` 把 `assets/icons/*.png` 用 `include_bytes!` 内嵌，`image` 解码后 Lanczos3 缩到 64px 存成 egui 纹理；绘制时 `painter.image(..., color)` 直接给白色字形染色，所以黑、强调蓝、禁用灰共用同一张素材，不必为每个状态各存一份。`theme.rs` 的 `draw_icon` 取不到纹理时回落 `Painter` 矢量路径（目前只剩「1:1」）。图标按钮统一 30×30、6px 圆角，悬停/按下/选中三态分别用浅灰底、深一点的灰底、`#E6F1FB` 底 + `#0067C0` 图标。带文字的按钮（欢迎页「打开 PDF 文件」、打印窗口「取消 / 打印 / 关闭」）走 `paint_button` 自绘：底板 + `Align2::CENTER_CENTER` 居中文字，绕开 `egui::Button` 按外层布局对齐内容的老毛病（`tests` 里有两条断言守着文字居中）。全局样式通过 `ctx.set_theme(ThemePreference::Light)` + `ctx.set_style_of(Theme::Light, ...)` 强制浅色（egui 0.35 起 `Context` 没有 `set_style`）。
+- **图标与主题**：`src/icons.rs` 把 `assets/icons/*.png` 用 `include_bytes!` 内嵌，`image` 解码后 Lanczos3 缩到 64px 存成 egui 纹理；绘制时 `painter.image(..., color)` 直接给白色字形染色，所以黑、强调黑、禁用灰共用同一张素材，不必为每个状态各存一份。`theme.rs` 的 `draw_icon` 取不到纹理时回落 `Painter` 矢量路径（目前只剩「1:1」）。图标按钮统一 30×30、6px 圆角，悬停/按下/选中三态分别用浅灰底、深一点的灰底、`#E9E9E9` 底 + `#1A1A1A` 图标。整套界面只用黑白灰，主按钮是纯黑底白字（悬停 `#3A3A3A`、按下纯黑）。带文字的按钮（欢迎页「打开 PDF 文件」、打印窗口「取消 / 打印 / 关闭」）走 `paint_button` 自绘：底板 + `Align2::CENTER_CENTER` 居中文字，绕开 `egui::Button` 按外层布局对齐内容的老毛病（`tests` 里有两条断言守着文字居中）。全局样式通过 `ctx.set_theme(ThemePreference::Light)` + `ctx.set_style_of(Theme::Light, ...)` 强制浅色（egui 0.35 起 `Context` 没有 `set_style`）。
 - **中文字体**：启动时加载系统 `msyh.ttc`（微软雅黑）作为 egui 默认字体，避免中文显示为方框。
 - **指针形状**：画布不接管指针形状——鼠标停在页面上时用系统默认箭头（不变成抓取手型），只有按钮才变手型；拖动平移照旧可用。
 - **打印**（`src/print.rs`，`windows-sys`）：不调 `PrintDlgW`，打印机由界面下拉框给出名字——`EnumPrintersW`（本机+网络，`PRINTER_INFO_4W`）列打印机、`GetDefaultPrinterW` 取默认值；`CreateDCW(null, 名字, …)` 直接拿该打印机的 `HDC`，`GetDeviceCaps` 取 `LOGPIXELSX/Y` 与可打印区 `HORZRES/VERTRES`，每页按纸张 DPI 算目标像素、等比缩放（「适合页面」，或「实际大小 1:1」）后居中，`pdfium` 渲染出的未预乘 RGBA 先合成到白底、转 BGRA 的 `BITMAPINFOHEADER`（`biHeight` 取负表示自上而下），再用 `StretchDIBits`（`HALFTONE`）贴进纸张，`StartPage/EndPage` 逐页提交，`EndDoc` 交给打印队列；份数不依赖驱动的排序功能，自己循环输出保证张数。`DOCINFO` 只写文件主名，避免「打印到 PDF」的默认文件名带应用后缀。
-- **共用打印表单**（`src/printform.rs`）：`PrintForm` 管打印机枚举、份数、范围（全部 / 当前页 / 自定义）、方向与缩放，`FormScope` 只描述这次是单份还是批量（批量模式下没有「当前页」）；表单里不放任何说明文字，选中项一律纯白底 + 细边框 + 蓝字，`取消 / 打印` 由窗口底部按钮栏画（`theme::primary_button` / `secondary_button` 自绘底板 + 居中文字），不再塞在表单列末尾。`ui()` 返回 `FormAction::{None,Cancel,Print}`，只有独立打印窗口调它（阅读器的 `Ctrl+P` 也是把文件和页码交给这个窗口），所以全应用只有一套打印页。
+- **共用打印表单**（`src/printform.rs`）：`PrintForm` 管打印机枚举、份数、范围（全部 / 当前页 / 自定义）、方向与缩放，`FormScope` 只描述这次是单份还是批量（批量模式下没有「当前页」）；表单里不放任何说明文字，选中项一律纯白底 + 细边框 + 黑字，`取消 / 打印` 由窗口底部按钮栏画（`theme::primary_button` / `secondary_button` 自绘底板 + 居中文字），不再塞在表单列末尾。`ui()` 返回 `FormAction::{None,Cancel,Print}`，只有独立打印窗口调它（阅读器的 `Ctrl+P` 也是把文件和页码交给这个窗口），所以全应用只有一套打印页。
 - **批量打印窗口**（`src/printwin.rs`）：`launch()` 处理 `--print`（可带 `--page N`），只创建一个 650px 宽、可缩放的 viewport（`with_resizable(true)` + 底部按钮栏），不构造 `ReaderApp`、不加载 PDF 页面；窗口里只有文件名列表 + 表单：预览列吃掉剩余宽度和全部高度，表单列固定 366，窗口比内容小时整块滚动。开窗高度 = 实测标题栏 + max(预览基准高, 表单自然高 + 列表高) + 实测按钮栏；之后只在内容变化时微调，用户拉过窗口就彻底交给他（`track_resize` / `auto_fit`）。阅读器的 `Ctrl+P` 就是 `Command::new(current_exe).args(["--print", 文件, "--page", 当前页])`，所以两个入口共用这一个窗口。点「打印」后 `tick()` 每帧推进一个文件（pdfium 是进程级单例，文档句柄不能跨线程，所以串行），完成后汇总「已发送 N 张」，无失败则 1.4s 后自动退出。
-- **右键菜单**（`src/shell.rs`）：`RegCreateKeyExW` / `RegSetValueExW` 写 `HKCU\Software\Classes\SystemFileAssociations\.pdf\shell\XiuduBatchPrint`，默认值即菜单文字（「打印」），`MultiSelectModel=Player` 声明支持多选，`command` 为 `"<exe>" --print "%1"`。静态动词足以覆盖「多选 PDF 右键打印」，不需要写 `IShellExtInit` / `IContextMenu` 那套 COM 外壳扩展，也不用管理员权限。
+- **注册表写入**（`src/reg.rs`）：`RegCreateKeyExW` / `RegSetValueExW` / `RegDeleteValueW` 只写 `HKCU`；权限按「写值 + 建子键」申请，失败退到「只写值」（系统托管的 `.pdf\*` 键只给了这一项）；改完调 `SHChangeNotify(SHCNE_ASSOCCHANGED)` 让资源管理器立刻重读图标。文件关联与图标在 `src/assoc.rs`。- **右键菜单**（`src/shell.rs`）：写 `HKCU\Software\Classes\SystemFileAssociations\.pdf\shell\XiuduBatchPrint`，默认值即菜单文字（「打印」），`MultiSelectModel=Player` 声明支持多选，`command` 为 `"<exe>" --print "%1"`。静态动词足以覆盖「多选 PDF 右键打印」，不需要写 `IShellExtInit` / `IContextMenu` 那套 COM 外壳扩展，也不用管理员权限。
 - **打印方向、缩放与色彩**（`src/print.rs`）：`Scale{FitPage,Actual,Custom}` + `Orientation{Auto,Portrait,Landscape}` + `ColorMode{Color,Mono}`。想要的纸张方向 = 自动跟页面 / 纵向 / 横向，靠 `DEVMODE` 下发到驱动（`DocumentPropertiesW` 取默认 → 改 `dmOrientation`、`dmColor` → `CreateDCW` 第 4 参传入）；`DM_COLOR` 只在 `DeviceCapabilitiesW(DC_COLORDEVICE)` 返回 1 的彩色机上才下发。纸和页朝向不一致时（`rotate = !square && 期望朝向 != 页面朝向`）把内容顺时针转 90° 铺满纸面——这条判断在打印和预览里是同一套，所以预览画的就是印出来的样子。缩放按可打印区 `HORZRES/VERTRES` 与页面尺寸算比例，居中贴图，超出部分由 GDI 裁边。
 - **预览联动**（`src/printform.rs`）：`PrintForm::sheet_fit(page)` 把「方向 + 缩放」换算成 `SheetFit{paper, content, rotate}`（pt 单位、可打印区按纸面缩 4%），`Preview::show` 用它在浅灰底板上画截断到纸面的投影纸片；旋转用带旋转 UV 的 `egui::Mesh`，非旋转分支是普通 `painter.image`，两条路都用 `painter.with_clip_rect(纸面)` 裁边。
 - **应用图标**：`tools/make_icon.ps1` 用 `System.Drawing` 把源图缩成 9 个尺寸写进 `assets/app.ico`（≤64 用 32 位 DIB 条目、≥128 用 PNG 压缩条目），`build.rs` 找 Windows SDK 里最新的 `x64\rc.exe` 编译 `$OUT_DIR/app.rc`（`1 ICON` + 中文 VERSIONINFO，必须写成 **UTF-16LE + BOM**，否则 rc 会按字节数错位报 `RC2133`），再用 `cargo:rustc-link-arg` 链接进 exe；运行时窗口图标由 `src/appicon.rs` 从 `assets/app-icon.png` 解出 `IconData` 挂到 `ViewportBuilder::with_icon`。
