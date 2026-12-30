@@ -23,7 +23,7 @@ const MAP = {
     close: "CancelIcon",
     contrast: "MoonIcon",
     file_download: "ArrowDownloadIcon",
-    fit_screen: "ExpandIcon",
+    fit_screen: "ScreenSizeIcon",
     folder_open: "FolderOpenIcon",
     folder: "FolderIcon",
     keyboard_arrow_left: "ChevronLeftIcon",
