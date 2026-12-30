@@ -5,6 +5,8 @@
 //! - `prefs`：偏好持久化（上次文件、页码、主题、最近打开）
 //! - 本文件：egui 界面与交互（工具栏、目录/搜索侧栏、画布绘制、快捷键）
 
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod appicon;
 mod assoc;
 mod engine;
@@ -39,8 +41,58 @@ const TURN_COOLDOWN: Duration = Duration::from_millis(220);
 /// 缩放后延迟栅格化，避免连续滚轮时每帧都重渲
 const RENDER_DEBOUNCE: Duration = Duration::from_millis(90);
 
+/// 调试版保留控制台；发布版双击启动不弹黑窗，只有诊断命令才临时接上控制台
+#[cfg(all(windows, not(debug_assertions)))]
+fn attach_console() {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_APPEND_DATA, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    use windows_sys::Win32::System::Console::{
+        ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE,
+        SetStdHandle,
+    };
+    unsafe {
+        // 已经被重定向（管道 / 文件）时 std 自己能写，别去抢控制台，否则调用方收不到输出
+        let existing = GetStdHandle(STD_OUTPUT_HANDLE);
+        if !existing.is_null() && existing != INVALID_HANDLE_VALUE {
+            return;
+        }
+        // 只接父进程已有的控制台（cmd / 终端里手动跑命令时能看到回显）；
+        // 父进程没有控制台（双击、安装器调用）就什么都不做，绝不新开黑窗
+        if AttachConsole(ATTACH_PARENT_PROCESS) == 0 {
+            return;
+        }
+        let name: Vec<u16> = "CONOUT$\0".encode_utf16().collect();
+        let handle = CreateFileW(
+            name.as_ptr(),
+            FILE_APPEND_DATA,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        );
+        if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
+            SetStdHandle(STD_OUTPUT_HANDLE, handle);
+            SetStdHandle(STD_ERROR_HANDLE, handle);
+        }
+    }
+}
+
+#[cfg(not(all(windows, not(debug_assertions))))]
+fn attach_console() {}
+
 fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().collect();
+
+    // 发布版没有控制台：只有这些诊断/安装命令需要看到回显
+    if matches!(
+        args.get(1).map(String::as_str),
+        Some("--render" | "--info" | "--print" | "--install-shell" | "--uninstall-shell")
+    ) {
+        attach_console();
+    }
 
     // 无界面模式：rust-pdf-reader --render <pdf> <out.png> [页码]
     if args.len() > 1 && args[1] == "--render" {

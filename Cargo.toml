@@ -26,6 +26,9 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_Shell",
     "Win32_Storage_Xps",
     "Win32_System_Memory",
+    # 发布版没有控制台，诊断命令要用 AttachConsole/AllocConsole + CONOUT$ 找回回显
+    "Win32_System_Console",
+    "Win32_Storage_FileSystem",
     # 资源管理器右键菜单：写 HKCU 注册表
     "Win32_System_Registry",
     "Win32_Security",

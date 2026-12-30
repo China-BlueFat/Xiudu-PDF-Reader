@@ -14,3 +14,6 @@ Thumbs.db
 /shell-ext/target
 /shell-ext/dist/*.exe
 /shell-ext/dist/*.dll
+
+# 安装包产物
+/dist/

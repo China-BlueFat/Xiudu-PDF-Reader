@@ -114,27 +114,38 @@
 
 ## 图标
 
-工具栏与侧栏图标来自用户指定的 iconfont 收藏 [pdf_sign（cid=43307）](https://www.iconfont.cn/collections/detail?spm=a313x.collections_index.i1.d9df05512.3e0a3a81osR6RT&cid=43307) 这一套 Material Symbols 风格字形。因为 iconfont 的公共库 detail 接口直接返回 404（`找不到这个公共库`），改为从同字形的官方开源源取图：
+三套图标分开管：**程序图标**、**.pdf 文件图标**、**界面里按钮用的图标集**。
 
-```
-https://fonts.gstatic.com/s/i/short-term/release/materialsymbolsoutlined/<name>/default/24px.svg
-```
+### 界面图标集（ProIcons）
 
-（Material Symbols Outlined，Apache 2.0；名字与该收藏里的图标一一对应。）取到的 SVG 用一次性的 `resvg` 小工具把 `<path>` 填成白色，栅格化成 96px 透明底 PNG，放进 `assets/icons/`，`include_bytes!` 内嵌进可执行文件。
-
-现有 15 个字形：`folder`（打开）、`folder_open`（闲置，原文件页签用）、`keyboard_arrow_left/right`（翻页）、`remove`/`add`（缩放 ±）、`fit_screen`（适宽）、`open_in_full`（整页）、`view_list`（目录）、`search`、`contrast`（夜间反色）、`file_download`（导出）、`print`、`close`（关闭侧栏）、`picture_as_pdf`（欢迎页兜底图标）。这套源里没有 `1:1` 对应的 `1_1`（404），「实际大小」按钮继续走矢量绘制。
-
-### 应用 logo
-
-应用图标是把名字直接画进去的字标：Win11 圆角底板（`#4A9CFA → #0067C0 → #064292` 渐变 + 左上柔光）上压白色「咻DO」，字标下方三道渐隐速度线，取「咻的一下就好了」的意思。字标必须逐字清晰、可复现，所以不用 AI 出图，而是 `tools/make_logo.ps1` 用 `System.Drawing` 直接画（`Microsoft YaHei UI Bold` 画「咻」、`Segoe UI Bold` 画「DO」，拉丁字重复描两遍补笔画厚度）：
+工具栏与侧栏的 15 个图标来自 [ProIcons](https://www.tubiao.cn/icons/set-proicons)（ProCode 维护、MIT 许可的 544 个图标，24px 网格、1.5px 描边、单色 `currentColor`）。源包是 npm 上的 `proicons`，裸 SVG 并不随包发布，只有 `dist/esm/icons/*.js` 里的一份图标一个 ESM 模块，路径数据写在 `createIcon({...}, [["path", {...}], ...])` 里。所以取图标是两步，脚本都在 `tools/`：
 
 ```powershell
-pwsh tools/make_logo.ps1 assets/logo-source.png                       # 1024×1024 源图
-pwsh tools/make_icon.ps1 assets/logo-source.png assets/app.ico assets/app-icon.png
-cargo build --release                                                  # build.rs 自动重编图标资源
+# 1. 解包 npm 包，把每个图标的图形元素拼成白色描边 SVG → assets/icons-svg/
+npm pack proicons --registry=https://registry.npmmirror.com
+tar -xzf proicons-*.tgz -C %TEMP%\proicons
+node tools/gen-proicons.mjs %TEMP%\proicons\package\dist\esm\icons
+
+# 2. SVG → 128px 透明底 PNG → assets/icons/（需要 @resvg/resvg-js）
+npm i @resvg/resvg-js --registry=https://registry.npmmirror.com
+node tools/svg2png.mjs .
 ```
 
-`assets/app-icon.png`（256px）同时用作窗口/任务栏图标和欢迎页顶部那块 logo（`appicon::texture` 把它缓存成 egui 纹理）。
+配色固定为 `#FFFFFF`：`theme::draw_icon` 用 `painter.image(..., color)` 做乘法染色，只有纯白 PNG 能被染成任意主题色。PNG 边长 128，`icons::texture` 再缩到 64px 纹理（图标实际画在 20px 左右，高分屏也够）。`assets/icons-svg/` 里的 SVG 是可复现的源，PNG 是产物，两个都入库。
+
+15 个字形与 ProIcons 原名的对应：`folder`←FolderIcon、`folder_open`←FolderOpenIcon、`keyboard_arrow_left/right`←ChevronLeft/RightIcon、`remove`/`add`←Subtract/AddIcon、`fit_screen`←ExpandIcon、`open_in_full`←FullScreenMaximizeIcon、`view_list`←BulletListIcon、`search`←SearchIcon、`contrast`←MoonIcon、`file_download`←ArrowDownloadIcon、`print`←PrinterIcon、`close`←CancelIcon、`picture_as_pdf`←PDFIcon。文件名保持不变，`icons.rs` 的 `include_bytes!` 不用动。ProIcons 里没有「1:1」对应的字号图标，「实际大小」按钮继续走矢量绘制。
+
+### 应用图标与 .pdf 文件图标
+
+- **程序图标**：`assets/logo-source.png`（512×512 红色圆角底 + 白色 PDF 纸张 + 黄色签字笔），由 `tools/make_icon.ps1` 生成九个尺寸的 `assets/app.ico` 和 256px 的 `assets/app-icon.png`；`build.rs` 每次重编 `$OUT_DIR/app.rc` 把它嵌进 exe，`appicon::texture` 又把 `app-icon.png` 缓存成 egui 纹理给窗口/任务栏和欢迎页用。换图只需覆盖 `logo-source.png` 再重跑一次：
+
+```powershell
+pwsh tools/make_icon.ps1 assets/logo-source.png assets/app.ico assets/app-icon.png
+cargo build --release
+```
+
+- **.pdf 文件图标**：`assets/pdf-file.ico`（9 个尺寸 16–256），和程序图标刻意区分开。装文件关联时复制到 `%LOCALAPPDATA%\rust-pdf-reader\pdf-file.ico` 并写成 ProgID 的 `DefaultIcon`；安装包装机时直接落在 `{app}\pdf-file.ico`。
+
 
 ## 构建与运行
 
@@ -206,6 +217,26 @@ rust-pdf-reader.exe --info  <input.pdf> [关键词]            # 打印页数/�
 
 这两个子命令不创建窗口，可用来在服务器上做批量预览，或验证 PDF 解析链路是否正常。
 
+发布版是 **GUI 子系统**（`#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]`），双击 exe 不再闪 cmd 黑窗。上面这些诊断命令的回显按两条规则处理：`stdout` 已经被重定向（管道 / 文件）就直接照写；否则尝试 `AttachConsole(ATTACH_PARENT_PROCESS)` 接上**父进程已有的**控制台（在 cmd / 终端里手动跑能看到输出），接不上就不出声 —— 绝不用 `AllocConsole` 新开黑窗，所以从安装器或双击调用时不会闪窗。
+
+### 5. 打包安装程序
+
+安装包脚本在 `installer/xiudo.iss`（Inno Setup 6，简体中文界面，语言文件 `installer/ChineseSimplified.isl`）：
+
+```powershell
+cargo build --release
+& "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe" installer\xiudo.iss
+# 产物：dist\咻DO-1.0.0-x64-安装包.exe
+```
+
+装到 `C:\Program Files\咻DO\`，内容是 `咻DO.exe`（发布 exe 改名而来）、`pdfium.dll`、`pdf-file.ico`、`README.md`。需要管理员权限（UAC 弹一次）。安装流程里会：
+
+1. 以**当前用户**身份跑一次 `咻DO.exe --install-shell`，写用户级文件关联和资源管理器右键「打印」动词（路径指到 `C:\Program Files\咻DO\咻DO.exe`）；
+2. 写机器级默认程序声明：`HKLM\Software\Xiudu.Pdf\Capabilities`、`HKLM\Software\RegisteredApplications`、`HKLM\Software\Classes\.pdf\OpenWithProgids`、`HKLM\Software\Classes\Applications\咻DO.exe`，让咻DO 出现在「设置 → 默认应用」列表里；每一条都单独 `try/except` 包住，某条被策略挡住只记日志、不中断安装（详见安装日志 `/LOG=`）；
+3. 打开系统「默认应用」设置页。
+
+> 最后那一步「把咻DO 设为默认 PDF 打开程序」只能用户自己点：`UserChoice` 带扩展名哈希签名，任何程序（包括安装器）都写不进去。卸载时 `--uninstall-shell` 清用户级关联，`[Code]` 再清机器级关联和可能残留的 `UserChoice`。
+
 ## 快捷键
 
 | 按键 | 作用 |
@@ -243,17 +274,25 @@ shell-ext/     实验：Win11 一级菜单用的 IExplorerCommand COM 外壳扩�
   src/lib.rs     零依赖手写 COM：IExplorerCommand / IObjectWithSite / IClassFactory
   dist/          AppxManifest.xml、dll、exe 副本与包资源（Add-AppxPackage -Register 用）
 assets/
-  icons/       内嵌的 15 个 Material Symbols 字形（96px 白色 PNG）
+  icons/       内嵌的 15 个 ProIcons 字形（128px 白色 PNG，运行时缩到 64px 纹理）
+  icons-svg/  上面那 15 个图标的 SVG 源（白色描边，可复现 PNG）
   app.ico      应用图标（16/20/24/32/40/48/64/128/256 多尺寸）
   app-icon.png 256px 版，运行时窗口图标 + 欢迎页 logo
-  logo-source.png 1024×1024 图标源图（make_logo.ps1 生成）
+  logo-source.png 512×512 图标源图（红色 PDF 图，make_icon.ps1 的输入）
+  pdf-file.ico .pdf 文件图标（9 个尺寸，和程序图标区分）
+installer/
+  xiudo.iss             Inno Setup 安装包脚本（装到 Program Files，写关联与默认程序声明）
+  ChineseSimplified.isl 简体中文界面语言文件（社区翻译）
 tests/
   sample.pdf   3 页、带 3 级书签的测试文档（tools/make_sample_pdf.py 生成）
 tools/
   make_sample_pdf.py  手工拼装最小 PDF，用于验证书签/翻页/搜索
-  make_logo.ps1       画「咻DO」字标图标源图（1024px，纯 System.Drawing）
   make_icon.ps1       源图 → 多尺寸 app.ico + 256px PNG（纯 System.Drawing，无外部依赖）
+  gen-proicons.mjs    ProIcons 的 ESM 模块 → 白色 SVG（assets/icons-svg/）
+  svg2png.mjs         SVG → 128px 白色 PNG（assets/icons/，依赖 @resvg/resvg-js）
+  make_logo.ps1       旧的「咻DO」字标绘制脚本（已被红色 PDF 图标取代，留档）
 docs/          界面与打印截图
+dist/          安装包产物（gitignore，不入库）
 pdfium/        运行时动态库
 ```
 
