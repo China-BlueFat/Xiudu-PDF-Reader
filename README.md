@@ -137,7 +137,7 @@ node tools/svg2png.mjs .
 
 ### 应用图标与 .pdf 文件图标
 
-- **程序图标**：`assets/logo-source.png`（512×512 红色圆角底 + 白色 PDF 纸张 + 黄色签字笔），由 `tools/make_icon.ps1` 生成九个尺寸的 `assets/app.ico` 和 256px 的 `assets/app-icon.png`；`build.rs` 每次重编 `$OUT_DIR/app.rc` 把它嵌进 exe，`appicon::texture` 又把 `app-icon.png` 缓存成 egui 纹理给窗口/任务栏和欢迎页用。换图只需覆盖 `logo-source.png` 再重跑一次：
+- **程序图标**：`assets/logo-source.png`（512×512 红色 PDF 文件夹，两张叠放的文档，透明背景），由 `tools/make_icon.ps1` 生成九个尺寸的 `assets/app.ico` 和 256px 的 `assets/app-icon.png`；`build.rs` 每次重编 `$OUT_DIR/app.rc` 把它嵌进 exe，`appicon::texture` 又把 `app-icon.png` 缓存成 egui 纹理给窗口/任务栏和欢迎页用。换图只需覆盖 `logo-source.png` 再重跑一次：
 
 ```powershell
 pwsh tools/make_icon.ps1 assets/logo-source.png assets/app.ico assets/app-icon.png
