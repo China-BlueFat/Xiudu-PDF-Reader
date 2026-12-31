@@ -37,6 +37,9 @@ const HEADER_H: f32 = 62.0;
 const BOTTOM_H: f32 = 53.0;
 /// 配置区上下内边距合计
 const CENTRAL_PAD: f32 = 16.0;
+/// 开窗高度补偿：列表外框（12）＋列表与表单间距（10）＋实测偏差，
+/// 保证默认窗口刚好能露满 5 行文件列表
+const LIST_SLACK: f32 = 30.0;
 /// 预览与表单之间的间距
 const COLUMN_GAP: f32 = 14.0;
 /// 窗口的最小内尺寸：再小表单就排不下（内容要铺满窗口、不允许溢出或外层滚动条），
@@ -187,7 +190,7 @@ fn content_height(rows_h: f32, count: usize) -> f32 {
 
 /// 窗口高度跟着文件数与表单行数走，单文件时不留下大块空白
 fn window_height(rows_h: f32, count: usize) -> f32 {
-    HEADER_H + CENTRAL_PAD + content_height(rows_h, count) + BOTTOM_H
+    HEADER_H + CENTRAL_PAD + content_height(rows_h, count) + BOTTOM_H + LIST_SLACK
 }
 
 /// 文件列表的一行高度
@@ -698,7 +701,7 @@ impl PrintWindow {
         if !self.auto_size {
             return;
         }
-        let needed = self.header_h + CENTRAL_PAD + content + self.bottom_h;
+        let needed = self.header_h + CENTRAL_PAD + content + self.bottom_h + LIST_SLACK;
         if (needed - self.requested_h).abs() > 1.0 {
             self.requested_h = needed;
             self.settle = 4;
