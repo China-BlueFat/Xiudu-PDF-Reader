@@ -18,7 +18,7 @@
 ; 版本号由 tools/bump-version.ps1 跟着提交一起维护；
 ; CI 里还会用 ISCC /DAppVersion=x.y.z 覆盖，所以这里写成可覆盖的形式
 #ifndef AppVersion
-  #define AppVersion "1.1.0"
+  #define AppVersion "1.2.1"
 #endif
 #define AppPublisher "罗中苑"
 #define AppExeName "咻DO.exe"
@@ -75,6 +75,12 @@ Filename: "ms-settings:defaultapps?registeredAppUser={#AppName}"; Description: "
 
 [UninstallRun]
 Filename: "{app}\{#AppExeName}"; Parameters: "--uninstall-shell"; Flags: runascurrentuser runhidden waituntilterminated; RunOnceId: "RemoveShellAssoc"
+
+; 卸载时把程序留下的目录一并清掉：偏好（prefs.txt）、打印队列、安装目录自身的残渣
+[UninstallDelete]
+Type: filesandordirs; Name: "{userappdata}\rust-pdf-reader"
+Type: filesandordirs; Name: "{localappdata}\rust-pdf-reader"
+Type: filesandordirs; Name: "{app}"
 
 [Code]
 const

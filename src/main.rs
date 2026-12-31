@@ -29,6 +29,7 @@ use eframe::egui::{
     pos2, vec2,
 };
 use engine::{Engine, PdfDoc, SearchHit};
+use prefs::ZoomMode;
 use theme::{Icon, TEXT, TEXT_WEAK};
 
 const APP_TITLE: &str = "咻DO · PDF 阅读器";
@@ -89,7 +90,7 @@ fn main() -> eframe::Result {
     // 发布版没有控制台：只有这些诊断/安装命令需要看到回显
     if matches!(
         args.get(1).map(String::as_str),
-        Some("--render" | "--info" | "--print" | "--install-shell" | "--uninstall-shell")
+        Some("--render" | "--preview" | "--info" | "--print" | "--install-shell" | "--uninstall-shell")
     ) {
         attach_console();
     }
@@ -98,6 +99,15 @@ fn main() -> eframe::Result {
     if args.len() > 1 && args[1] == "--render" {
         if let Err(err) = render_to_png(&args) {
             eprintln!("渲染失败：{err:#}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+
+    // 诊断模式：把打印页那块预览按同样的几何关系离线画出来，肉眼核对方向和缩放
+    if args.len() > 1 && args[1] == "--preview" {
+        if let Err(err) = preview_to_png(&args) {
+            eprintln!("预览渲染失败：{err:#}");
             std::process::exit(1);
         }
         return Ok(());
@@ -192,13 +202,25 @@ fn main() -> eframe::Result {
         _ => {}
     }
 
+    // 主窗口沿用上次的尺寸 / 位置 / 最大化状态
+    let startup = prefs::Prefs::load();
+    let size = startup.window_size.unwrap_or((1240.0, 840.0));
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([size.0.max(860.0), size.1.max(560.0)])
+        .with_min_inner_size([860.0, 560.0])
+        .with_title(APP_TITLE);
+    if let Some((x, y)) = startup.window_pos {
+        viewport = viewport.with_position([x, y]);
+    } else if let Some((x, y)) = centered_position((size.0.max(860.0), size.1.max(560.0))) {
+        // 第一次打开：窗口摆在屏幕正中
+        viewport = viewport.with_position([x, y]);
+    }
+    if startup.window_maximized {
+        viewport = viewport.with_maximized(true);
+    }
+
     let options = eframe::NativeOptions {
-        viewport: appicon::apply(
-            egui::ViewportBuilder::default()
-                .with_inner_size([1240.0, 840.0])
-                .with_min_inner_size([860.0, 560.0])
-                .with_title(APP_TITLE),
-        ),
+        viewport: appicon::apply(viewport),
         ..Default::default()
     };
 
@@ -246,9 +268,132 @@ fn render_to_png(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// 诊断模式：把打印页左侧预览按同一套几何关系离线画成 PNG。
+///
+/// 用法：`--preview <input.pdf> <out.png> [portrait|landscape|auto] [fitpage|actual|NN] [页码]`
+///
+/// 预览是在 GUI 里画的，不方便自动核对；这条命令用 `PrintForm::sheet_fit` 的同一份计算
+/// 合成图像，用来确认「方向 / 缩放」有没有把内容摆到该去的位置。
+fn preview_to_png(args: &[String]) -> Result<()> {
+    use print::{Orientation, Scale};
+
+    let input = args.get(2).context(
+        "用法：--preview <input.pdf> <out.png> [portrait|landscape|auto] [fitpage|actual|百分比] [页码]",
+    )?;
+    let output = args.get(3).context(
+        "用法：--preview <input.pdf> <out.png> [portrait|landscape|auto] [fitpage|actual|百分比] [页码]",
+    )?;
+
+    let orientation = match args.get(4).map(String::as_str) {
+        Some("portrait") => Orientation::Portrait,
+        Some("landscape") => Orientation::Landscape,
+        Some("auto") | None => Orientation::Auto,
+        Some(other) => {
+            return Err(anyhow!(
+                "方向只能是 portrait / landscape / auto，收到「{other}」"
+            ));
+        }
+    };
+
+    let mut form = printform::PrintForm::new(false, 1);
+    form.orientation = orientation;
+    form.scale = match args.get(5).map(String::as_str) {
+        Some("actual") => Scale::Actual,
+        Some("fitpage") | None => Scale::FitPage,
+        Some(text) => {
+            form.percent = text.to_owned();
+            Scale::Custom
+        }
+    };
+
+    let page: usize = args.get(6).and_then(|value| value.parse().ok()).unwrap_or(1);
+
+    let engine = Engine::load()?;
+    let doc = engine.open(Path::new(input))?;
+    let index = page.saturating_sub(1).min(doc.page_count.saturating_sub(1));
+    let (pw, ph) = doc.page_size(index);
+    let (pw, ph) = (pw.max(1.0), ph.max(1.0));
+    let fit = form.sheet_fit(vec2(pw, ph));
+
+    /// 预览内部按每 pt 2 像素合成，和高 DPI 下的实际观感接近
+    const PP: f32 = 2.0;
+
+    let paper_px = [
+        (fit.paper.x * PP).round().max(1.0) as u32,
+        (fit.paper.y * PP).round().max(1.0) as u32,
+    ];
+    let mut canvas =
+        image::RgbaImage::from_pixel(paper_px[0], paper_px[1], image::Rgba([255, 255, 255, 255]));
+
+    let rendered = doc.render(index, [pw * PP, ph * PP])?;
+    let page_img = image::RgbaImage::from_raw(
+        rendered.width_px as u32,
+        rendered.height_px as u32,
+        rendered.rgba,
+    )
+    .ok_or_else(|| anyhow!("渲染结果的像素数据长度不匹配"))?;
+
+    // 内容永远正向：不旋转，按缩放比等比贴进纸里
+    let target = [
+        (fit.content.x * PP).round().max(1.0) as u32,
+        (fit.content.y * PP).round().max(1.0) as u32,
+    ];
+    let scaled = image::imageops::resize(
+        &page_img,
+        target[0],
+        target[1],
+        image::imageops::FilterType::Lanczos3,
+    );
+
+    // 内容居中摆进纸里，出界部分直接裁掉（和预览的 clip 一个意思）
+    let ox = (paper_px[0] as i64 - target[0] as i64) / 2;
+    let oy = (paper_px[1] as i64 - target[1] as i64) / 2;
+    for y in 0..target[1] {
+        let dst_y = oy + y as i64;
+        if dst_y < 0 || dst_y >= paper_px[1] as i64 {
+            continue;
+        }
+        for x in 0..target[0] {
+            let dst_x = ox + x as i64;
+            if dst_x < 0 || dst_x >= paper_px[0] as i64 {
+                continue;
+            }
+            let src = scaled.get_pixel(x, y);
+            let alpha = src[3] as u32;
+            if alpha == 0 {
+                continue;
+            }
+            let bg = canvas.get_pixel(dst_x as u32, dst_y as u32);
+            let blend = |fg: u8, bk: u8| -> u8 {
+                ((fg as u32 * alpha + bk as u32 * (255 - alpha)) / 255) as u8
+            };
+            canvas.put_pixel(
+                dst_x as u32,
+                dst_y as u32,
+                image::Rgba([blend(src[0], bg[0]), blend(src[1], bg[1]), blend(src[2], bg[2]), 255]),
+            );
+        }
+    }
+
+    canvas
+        .save(output)
+        .with_context(|| format!("写入图片失败：{output}"))?;
+
+    println!(
+        "纸张 {:.0}×{:.0} pt · 内容 {:.0}×{:.0} pt · 占纸 宽{:.0}% 高{:.0}%",
+        fit.paper.x,
+        fit.paper.y,
+        fit.content.x,
+        fit.content.y,
+        fit.content.x / fit.paper.x * 100.0,
+        fit.content.y / fit.paper.y * 100.0
+    );
+    println!("预览图 → {output}");
+    Ok(())
+}
+
 /// 命令行自检：打印页数、页面尺寸、书签与关键词命中，便于确认解析链路正常
-fn print_info(args: &[String]) -> Result<()> {
-    let input = args.get(2).context("用法：--info <input.pdf> [关键词]")?;
+fn print_info(args: &[String]) -> Result<()> {    let input = args.get(2).context("用法：--info <input.pdf> [关键词]")?;
     let keyword = args.get(3);
 
     let engine = Engine::load()?;
@@ -285,12 +430,6 @@ fn print_info(args: &[String]) -> Result<()> {
     let text = doc.page_text(0)?;
     println!("首页文本长度：{} 字符", text.chars().count());
     Ok(())
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ZoomMode {    Manual,
-    FitWidth,
-    FitPage,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -360,7 +499,8 @@ struct ReaderApp {
     error: Option<String>,
     pending_copy: Option<String>,
     pending_title: Option<String>,
-
+    /// 上次把窗口 / 缩放写进偏好的时刻（节流用）
+    last_persist: Instant,
 }
 
 impl ReaderApp {
@@ -382,8 +522,8 @@ impl ReaderApp {
             doc: None,
             page: 0,
             page_input: "1".to_owned(),
-            zoom: 1.0,
-            zoom_mode: ZoomMode::FitWidth,
+            zoom: prefs.zoom,
+            zoom_mode: prefs.zoom_mode,
             pan: Vec2::ZERO,
             pending_pan_reset: true,
             tex: None,
@@ -403,9 +543,11 @@ impl ReaderApp {
             error,
             pending_copy: None,
             pending_title: None,
+            last_persist: Instant::now(),
         };
 
-        // 命令行传入的 PDF 优先，其次恢复上次阅读的文件与页码
+        // 命令行传入的 PDF 才直接打开；从菜单/图标启动时只显示欢迎页，
+        // 不自动翻出上次看的文件（要接着看就从欢迎页的「最近打开」里点）
         let cli_file = std::env::args()
             .nth(1)
             .filter(|arg| !arg.starts_with("--"))
@@ -414,10 +556,6 @@ impl ReaderApp {
 
         if let Some(path) = cli_file {
             app.open_path(path);
-        } else if let Some(path) = app.prefs.last_file.clone() {
-            if path.is_file() {
-                app.open_path(path);
-            }
         }
 
         app
@@ -1426,6 +1564,93 @@ impl ReaderApp {
             theme::CANVAS_BG
         }
     }
+
+    /// 把窗口尺寸/位置和当前缩放写进偏好（1.2 秒最多一次，别每帧落盘）。
+    ///
+    /// 最大化时只记「最大化」这个状态，不改窗口化的尺寸，否则下次取消最大化会撑满屏。
+    fn persist_state(&mut self, ctx: &egui::Context) {
+        let now = Instant::now();
+        if now.duration_since(self.last_persist) < Duration::from_millis(1200) {
+            return;
+        }
+
+        let (inner, outer, maximized) = ctx.input(|input| {
+            let viewport = input.viewport();
+            (
+                viewport.inner_rect,
+                viewport.outer_rect,
+                viewport.maximized.unwrap_or(false),
+            )
+        });
+
+        let mut dirty = false;
+
+        if let Some(inner) = inner {
+            if inner.width() > 1.0 && inner.height() > 1.0 {
+                let size = (inner.width(), inner.height());
+                let corner = outer.map_or(inner.min, |rect| rect.min);
+                let pos = (corner.x, corner.y);
+
+                if maximized {
+                    if !self.prefs.window_maximized {
+                        self.prefs.window_maximized = true;
+                        dirty = true;
+                    }
+                } else {
+                    let moved = self.prefs.window_size.map_or(true, |old| {
+                        (old.0 - size.0).abs() > 0.5 || (old.1 - size.1).abs() > 0.5
+                    }) || self
+                        .prefs
+                        .window_pos
+                        .map_or(true, |old| (old.0 - pos.0).abs() > 0.5 || (old.1 - pos.1).abs() > 0.5)
+                        || self.prefs.window_maximized;
+                    if moved {
+                        self.prefs.remember_window(size, pos, false);
+                        dirty = true;
+                    }
+                }
+            }
+        }
+
+        if self.prefs.zoom_mode != self.zoom_mode || (self.prefs.zoom - self.zoom).abs() > 1e-3 {
+            self.prefs.remember_zoom(self.zoom_mode, self.zoom);
+            dirty = true;
+        }
+
+        if dirty {
+            self.prefs.save();
+            self.last_persist = now;
+        }
+    }
+}
+
+/// 没记过窗口位置时算一个屏幕正中的位置（逻辑点）。
+/// 用主屏尺寸和窗口内尺寸反推外框：多显示器下也只按主屏居中，行为可预期。
+pub(crate) fn centered_position(inner: (f32, f32)) -> Option<(f32, f32)> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+        unsafe {
+            let cx = GetSystemMetrics(SM_CXSCREEN) as f32;
+            let cy = GetSystemMetrics(SM_CYSCREEN) as f32;
+            if cx < 1.0 || cy < 1.0 {
+                return None;
+            }
+            let dpi = GetDpiForSystem() as f32;
+            let scale = if dpi > 1.0 { dpi / 96.0 } else { 1.0 };
+            // 标题栏 + 边框粗算，够让窗口看起来在正中
+            let outer = (inner.0 + 16.0, inner.1 + 39.0);
+            let x = ((cx / scale) - outer.0) * 0.5;
+            let y = ((cy / scale) - outer.1) * 0.5;
+            Some((x.max(0.0), y.max(0.0)))
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = inner;
+        None
+    }
 }
 
 impl eframe::App for ReaderApp {
@@ -1448,7 +1673,10 @@ impl eframe::App for ReaderApp {
             ctx.copy_text(text);
         }
 
+        // 第一次启动（没有位置记录）时窗口已在创建时就摆在屏幕正中，这里不用再动
+
         self.handle_shortcuts(&ctx);
+        self.persist_state(&ctx);
         self.show_toolbar(ui);
         if self.error.is_some() {
             self.show_error_banner(ui);

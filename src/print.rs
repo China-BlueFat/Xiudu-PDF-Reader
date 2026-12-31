@@ -61,6 +61,35 @@ pub enum ColorMode {
     Mono,
 }
 
+/// 双面打印方式（驱动不支持时这一行只有「单面」可选）
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Duplex {
+    Simplex,
+    /// 长边翻转：像翻书那样左右翻页，竖版文档的常规选择
+    LongEdge,
+    /// 短边翻转：上下翻页，横向内容用这个方向才顺
+    ShortEdge,
+}
+
+impl Duplex {
+    pub fn to_text(self) -> &'static str {
+        match self {
+            Duplex::Simplex => "simplex",
+            Duplex::LongEdge => "long",
+            Duplex::ShortEdge => "short",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "simplex" => Some(Duplex::Simplex),
+            "long" => Some(Duplex::LongEdge),
+            "short" => Some(Duplex::ShortEdge),
+            _ => None,
+        }
+    }
+}
+
 /// 一份打印任务：一份文档、一个页码范围、若干份数
 #[derive(Clone, Debug)]
 pub struct PrintJob {
@@ -76,6 +105,8 @@ pub struct PrintJob {
     pub orientation: Orientation,
     /// 彩色还是黑白（黑白打印机忽略这一项）
     pub color: ColorMode,
+    /// 单面 / 双面（驱动不支持双面时忽略）
+    pub duplex: Duplex,
 }
 
 /// 枚举可用打印机（本机 + 已连接的网络打印机），按名称排序
@@ -111,6 +142,17 @@ pub fn supports_color(_printer: &str) -> bool {
     false
 }
 
+/// 这台打印机支不支持双面输出（`DC_DUPLEX` 返回 2 才算支持）
+#[cfg(windows)]
+pub fn supports_duplex(printer: &str) -> bool {
+    platform::supports_duplex(printer)
+}
+
+#[cfg(not(windows))]
+pub fn supports_duplex(_printer: &str) -> bool {
+    false
+}
+
 /// 把 `doc` 按 `job` 输出到打印机，返回实际输出的张数
 #[cfg(windows)]
 pub fn print(doc: &PdfDoc, job: &PrintJob) -> Result<usize> {
@@ -130,20 +172,21 @@ mod platform {
     use windows_sys::Win32::Foundation::GetLastError;
     use windows_sys::Win32::Graphics::Gdi::{
         BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateDCW, DEVMODEW, DMCOLOR_COLOR, DMCOLOR_MONOCHROME,
-        DM_COLOR, DM_ORIENTATION, DM_OUT_BUFFER, DMORIENT_LANDSCAPE, DMORIENT_PORTRAIT,
-        DIB_RGB_COLORS, DeleteDC, GetDeviceCaps, HALFTONE, HDC, HORZRES, LOGPIXELSX, LOGPIXELSY,
-        SRCCOPY, SetBrushOrgEx, SetStretchBltMode, StretchDIBits, VERTRES,
+        DM_COLOR, DM_DUPLEX, DMDUP_HORIZONTAL, DMDUP_SIMPLEX, DMDUP_VERTICAL, DM_ORIENTATION,
+        DM_OUT_BUFFER, DMORIENT_LANDSCAPE, DMORIENT_PORTRAIT, DIB_RGB_COLORS, DeleteDC,
+        GetDeviceCaps, HALFTONE, HDC, HORZRES, LOGPIXELSX, LOGPIXELSY, SRCCOPY, SetBrushOrgEx,
+        SetStretchBltMode, StretchDIBits, VERTRES,
     };
     use windows_sys::Win32::Graphics::Printing::{
         ClosePrinter, DocumentPropertiesW, EnumPrintersW, GetDefaultPrinterW, OpenPrinterW,
         PRINTER_ENUM_CONNECTIONS, PRINTER_ENUM_LOCAL, PRINTER_HANDLE, PRINTER_INFO_4W,
     };
     use windows_sys::Win32::Storage::Xps::{
-        AbortDoc, DC_COLORDEVICE, DOCINFOW, DeviceCapabilitiesW, EndDoc, EndPage, StartDocW,
-        StartPage,
+        AbortDoc, DC_COLORDEVICE, DC_DUPLEX, DOCINFOW, DeviceCapabilitiesW, EndDoc, EndPage,
+        StartDocW, StartPage,
     };
 
-    use super::{ColorMode, Orientation, PrintJob, Scale};
+    use super::{ColorMode, Duplex, Orientation, PrintJob, Scale};
     use crate::engine::PdfDoc;
 
     /// 本机 + 网络打印机，名称去重排序
@@ -237,6 +280,21 @@ mod platform {
         flags > 0
     }
 
+    /// 打印机支不支持双面（`DC_DUPLEX`：1 = 只支持单面，2 = 支持双面）
+    pub fn supports_duplex(printer: &str) -> bool {
+        let device: Vec<u16> = printer.encode_utf16().chain(std::iter::once(0)).collect();
+        let flags = unsafe {
+            DeviceCapabilitiesW(
+                device.as_ptr(),
+                std::ptr::null(),
+                DC_DUPLEX,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            )
+        };
+        flags >= 2
+    }
+
     pub fn print(doc: &PdfDoc, job: &PrintJob) -> Result<usize> {
         if doc.page_count == 0 {
             return Err(anyhow!("这个 PDF 里没有可打印的页面"));
@@ -256,8 +314,10 @@ mod platform {
         let landscape = resolve_landscape(job.orientation, first_w, first_h);
         // 黑白/彩色只在彩色打印机上才往驱动里塞
         let color = supports_color(printer).then_some(job.color == ColorMode::Color);
+        // 双面同理：只支持单面的机器别往 DEVMODE 里写
+        let duplex = supports_duplex(printer).then_some(job.duplex);
 
-        let (hdc, devmode) = create_dc(printer, landscape, color)?;
+        let (hdc, devmode) = create_dc(printer, landscape, color, duplex)?;
         let result = print_pages(hdc, doc, from, to, copies, job);
         unsafe {
             if result.is_err() {
@@ -293,16 +353,20 @@ mod platform {
         printer: &str,
         landscape: Option<bool>,
         color: Option<bool>,
+        duplex: Option<Duplex>,
     ) -> Result<(HDC, DevMode)> {
         let device: Vec<u16> = printer.encode_utf16().chain(std::iter::once(0)).collect();
 
-        if landscape.is_some() || color.is_some() {
+        if landscape.is_some() || color.is_some() || duplex.is_some() {
             if let Some(mut devmode) = DevMode::query(printer) {
                 if let Some(landscape) = landscape {
                     devmode.set_landscape(landscape);
                 }
                 if let Some(color) = color {
                     devmode.set_color(color);
+                }
+                if let Some(duplex) = duplex {
+                    devmode.set_duplex(duplex);
                 }
                 let hdc = unsafe {
                     CreateDCW(
@@ -405,23 +469,9 @@ mod platform {
         let want_w = page_w / 72.0 * dpi[0];
         let want_h = page_h / 72.0 * dpi[1];
 
-        // 想要的纸张方向：自动跟随页面，纵向/横向由用户指定。
-        // 纸和页的朝向不一致时，把内容顺时针转 90° 铺满纸面（WPS / Acrobat 也是这个做法），
-        // 预览里的 rotate 用的是同一套判断。
-        let page_landscape = want_w > want_h;
-        let square = (page_w - page_h).abs() <= 1.0;
-        let desired_landscape = match job.orientation {
-            Orientation::Auto => page_landscape,
-            Orientation::Portrait => false,
-            Orientation::Landscape => true,
-        };
-        let rotate = !square && desired_landscape != page_landscape;
-
-        let (content_w, content_h) = if rotate {
-            (want_h, want_w)
-        } else {
-            (want_w, want_h)
-        };
+        // 方向只决定纸张朝哪（竖纸 / 横纸），文件内容永远保持正向，不跟着纸旋转。
+        // 纸和页比例不一致时，内容按可打印区等比缩放后居中，剩下的部分就是留白。
+        let (content_w, content_h) = (want_w, want_h);
 
         let factor = match job.scale {
             Scale::FitPage => (area[0] as f32 / content_w).min(area[1] as f32 / content_h),
@@ -434,14 +484,9 @@ mod platform {
         let dest_h = (content_h * factor).round().max(1.0) as i32;
 
         let rendered = doc.render(index, [dest_w as f32, dest_h as f32])?;
-        let mut src_w = rendered.width_px;
-        let mut src_h = rendered.height_px;
+        let src_w = rendered.width_px;
+        let src_h = rendered.height_px;
         let mut pixels = rendered.rgba;
-        if rotate {
-            let (w, h) = rotate_90_cw(&mut pixels, src_w, src_h);
-            src_w = w;
-            src_h = h;
-        }
         composite_on_white_bgra(&mut pixels);
 
         let mut info: BITMAPINFO = unsafe { std::mem::zeroed() };
@@ -587,22 +632,22 @@ mod platform {
                 };
             }
         }
-    }
 
-    /// 把 RGBA 位图顺时针转 90°，返回新宽高
-    fn rotate_90_cw(pixels: &mut [u8], width: usize, height: usize) -> (usize, usize) {
-        let (new_w, new_h) = (height, width);
-        let mut out = vec![0u8; pixels.len()];
-        for y in 0..height {
-            for x in 0..width {
-                let src = (y * width + x) * 4;
-                // 顺时针：原 (x, y) → 新 (height-1-y, x)
-                let dst = (x * new_w + (height - 1 - y)) * 4;
-                out[dst..dst + 4].copy_from_slice(&pixels[src..src + 4]);
+        /// 改双面方式：不支持的机器不会走到这里
+        fn set_duplex(&mut self, duplex: Duplex) {
+            if self.buffer.len() < std::mem::size_of::<DEVMODEW>() {
+                return;
+            }
+            let devmode = self.buffer.as_mut_ptr() as *mut DEVMODEW;
+            unsafe {
+                (*devmode).dmFields |= DM_DUPLEX;
+                (*devmode).dmDuplex = match duplex {
+                    Duplex::Simplex => DMDUP_SIMPLEX,
+                    Duplex::LongEdge => DMDUP_VERTICAL,
+                    Duplex::ShortEdge => DMDUP_HORIZONTAL,
+                };
             }
         }
-        pixels.copy_from_slice(&out);
-        (new_w, new_h)
     }
 
     /// 读一个以 0 结尾的 UTF-16 字符串

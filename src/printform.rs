@@ -8,8 +8,9 @@ use eframe::egui::{
     StrokeKind, pos2, vec2,
 };
 
-use crate::print::{self, ColorMode, Orientation, Scale};
-use crate::theme::{self, ACCENT, ACCENT_SOFT, DIVIDER, FIELD_BG, SURFACE, TEXT, TEXT_WEAK};
+use crate::prefs;
+use crate::print::{self, ColorMode, Duplex, Orientation, Scale};
+use crate::theme::{self, ACCENT, ACCENT_SOFT, DIVIDER, FIELD_BG, SURFACE, TEXT, TEXT_DISABLED, TEXT_WEAK};
 
 /// 页码范围选项
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -43,7 +44,7 @@ pub const PREVIEW_H: f32 = 300.0;
 /// 表单列宽度（字段名 62 + 下拉 300）
 pub const FORM_W: f32 = 366.0;
 
-/// 打印页左侧的页面预览：把「这次要打的第一页」栅格化成缩略图，
+/// 打印页左侧的页面预览：把当前要看的那一页栅格化成缩略图，
 /// 套上纸白底和投影，效果对齐 WPS 打印 PDF 时的那块预览。
 pub struct Preview {
     texture: Option<egui::TextureHandle>,
@@ -51,6 +52,24 @@ pub struct Preview {
     page: egui::Vec2,
     /// 当前预览的（文件，0 基页码），用来判断要不要重新渲染
     key: Option<(std::path::PathBuf, usize)>,
+    /// 上次用滚轮 / 点击翻页的时刻（节流，免得一次滚轮翻走好几页）
+    last_nav: Option<std::time::Instant>,
+}
+
+/// 预览上点左右箭头时的切换方向（预览只显示一页，不做页内翻动）
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PreviewStep {
+    /// 上一个文件（批量打印时才有）
+    PrevFile,
+    /// 下一个文件
+    NextFile,
+}
+
+/// 预览面板要画的状态：现在是第几个文件、一共几个
+#[derive(Clone, Copy)]
+pub struct PreviewNav {
+    pub file_index: usize,
+    pub file_count: usize,
 }
 
 impl Default for Preview {
@@ -59,6 +78,7 @@ impl Default for Preview {
             texture: None,
             page: vec2(595.0, 842.0),
             key: None,
+            last_nav: None,
         }
     }
 }
@@ -77,6 +97,12 @@ impl Preview {
 
         match doc.render(index, [PREVIEW_RENDER_PX, PREVIEW_RENDER_PX]) {
             Ok(rendered) => {
+                // 页面比例以**位图真实宽高**为准：pdfium 对 /Rotate、裁切框的处理
+                // 最终都体现在位图上，用它算纸的方向才不会和真正打出来的纸对不上
+                let bitmap = vec2(rendered.width_px as f32, rendered.height_px as f32);
+                if bitmap.x > 1.0 && bitmap.y > 1.0 {
+                    self.page = bitmap;
+                }
                 let image = egui::ColorImage::from_rgba_unmultiplied(
                     [rendered.width_px, rendered.height_px],
                     &rendered.rgba,
@@ -106,9 +132,17 @@ impl Preview {
     ///
     /// 和 WPS 的打印预览一个逻辑：**显示的是这次真正会印出来的那一张纸**——方向和
     /// 缩放一变，纸面比例、内容在纸上的大小跟着变，超出纸面的部分照样被裁掉。
-    pub fn show(&self, ui: &mut egui::Ui, size: egui::Vec2, form: &PrintForm) {
-        let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-        let painter = ui.painter();
+    ///
+    /// 批量打印时预览可以左右换文件，点了箭头就把方向返回给调用方。
+    pub fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        size: egui::Vec2,
+        form: &PrintForm,
+        nav: PreviewNav,
+    ) -> Option<PreviewStep> {
+        let (rect, _response) = ui.allocate_exact_size(size, Sense::hover());
+        let painter = ui.painter().clone();
         painter.rect(
             rect,
             CornerRadius::same(8),
@@ -119,7 +153,7 @@ impl Preview {
 
         let inner = rect.shrink(14.0);
         if inner.width() < 8.0 || inner.height() < 8.0 {
-            return;
+            return None;
         }
 
         // 纸张：选「横向」时预览里的纸也跟着横过来
@@ -127,50 +161,147 @@ impl Preview {
         let scale = (inner.width() / fit.paper.x).min(inner.height() / fit.paper.y);
         let paper = egui::Rect::from_center_size(inner.center(), fit.paper * scale);
 
-        theme::paint_page_shadow(painter, paper);
+        theme::paint_page_shadow(&painter, paper);
         painter.rect_filled(paper, CornerRadius::same(2), SURFACE);
 
-        let Some(texture) = &self.texture else {
-            return;
-        };
-
-        // 内容按「缩放」摆进纸里，纸张四边之外一律裁掉
-        let printable = paper.shrink2(vec2(paper.width() * 0.02, paper.height() * 0.02));
-        let content = egui::Rect::from_center_size(paper.center(), fit.content * scale);
-        let painter = painter.with_clip_rect(printable);
-        let uv = egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
-
-        if fit.rotate {
-            // 纸和页比例不符：内容顺时针转 90°（和打印时 rotate_90_cw 一个方向）
-            let mut mesh = egui::Mesh::with_texture(texture.id());
-            for (position, uv) in [
-                (content.left_top(), pos2(0.0, 1.0)),
-                (content.right_top(), pos2(0.0, 0.0)),
-                (content.right_bottom(), pos2(1.0, 0.0)),
-                (content.left_bottom(), pos2(1.0, 1.0)),
-            ] {
-                mesh.vertices.push(egui::epaint::Vertex {
-                    pos: position,
-                    uv,
-                    color: Color32::WHITE,
-                });
-            }
-            mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
-            painter.add(egui::Shape::mesh(mesh));
-        } else {
-            painter.image(texture.id(), content, uv, Color32::WHITE);
+        if let Some(texture) = &self.texture {
+            // 内容按「缩放」摆进纸里，纸张四边之外一律裁掉
+            let printable = paper.shrink2(vec2(paper.width() * 0.02, paper.height() * 0.02));
+            let content = egui::Rect::from_center_size(paper.center(), fit.content * scale);
+            let clipped = painter.clone().with_clip_rect(printable);
+            let uv = egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+            // 内容永远正向贴进纸里，不旋转
+            clipped.image(texture.id(), content, uv, Color32::WHITE);
         }
+
+        // 预览只显示一页，左右两个悬浮箭头用来在文件之间切换
+        let mut step = None;
+        let edge = 5.0;
+        if nav.file_count > 1 {
+            let y = rect.center().y;
+            let x_left = rect.left() + edge + NAV_BTN * 0.5;
+            let x_right = rect.right() - edge - NAV_BTN * 0.5;
+            if nav_button(ui, &painter, "prev-file", pos2(x_left, y), Chevron::Left, true) {
+                step = Some(PreviewStep::PrevFile);
+            }
+            if nav_button(ui, &painter, "next-file", pos2(x_right, y), Chevron::Right, true) {
+                step = Some(PreviewStep::NextFile);
+            }
+        }
+
+        // 鼠标停在预览上时滚轮也能换文件；一次滚轮会持续好几帧，用 last_nav 节流
+        if step.is_none() && nav.file_count > 1 && _response.hovered() {
+            let (dx, dy, shift) = ui.input(|input| {
+                let (mut dx, mut dy) = (0.0f32, 0.0f32);
+                for event in &input.events {
+                    if let egui::Event::MouseWheel { unit, delta, .. } = event {
+                        // 行/页单位换算成像素，判断方向够用了
+                        let step = match unit {
+                            egui::MouseWheelUnit::Line => 50.0,
+                            egui::MouseWheelUnit::Point => 1.0,
+                            egui::MouseWheelUnit::Page => 400.0,
+                        };
+                        dx += delta.x * step;
+                        dy += delta.y * step;
+                    }
+                }
+                (dx, dy, input.modifiers.shift)
+            });
+            let now = std::time::Instant::now();
+            let ready = self.last_nav.map_or(true, |last| {
+                now.duration_since(last) >= std::time::Duration::from_millis(120)
+            });
+            if ready {
+                let _ = shift;
+                let wheel = if dy.abs() > 0.5 {
+                    Some(if dy < 0.0 {
+                        PreviewStep::NextFile
+                    } else {
+                        PreviewStep::PrevFile
+                    })
+                } else if dx.abs() > 0.5 {
+                    Some(if dx > 0.0 {
+                        PreviewStep::NextFile
+                    } else {
+                        PreviewStep::PrevFile
+                    })
+                } else {
+                    None
+                };
+                if let Some(step) = wheel {
+                    self.last_nav = Some(now);
+                    return Some(step);
+                }
+            }
+        }
+
+        // 角标：左下角标「第几个文件 / 一共几个文件」，单文件时不出现
+        if nav.file_count > 1 {
+            painter.text(
+                pos2(rect.left() + 10.0, rect.bottom() - 7.0),
+                Align2::LEFT_BOTTOM,
+                format!("{} / {}", nav.file_index + 1, nav.file_count),
+                FontId::proportional(11.0),
+                TEXT_WEAK,
+            );
+        }
+
+        step
     }
+}
+
+/// 预览面板上悬浮的箭头按钮尺寸
+const NAV_BTN: f32 = 26.0;
+
+/// 箭头朝向
+enum Chevron {
+    Left,
+    Right,
+}
+
+/// 画一个悬浮的小圆按钮，返回这一帧有没有被点
+fn nav_button(
+    ui: &mut egui::Ui,
+    painter: &egui::Painter,
+    key: &'static str,
+    center: egui::Pos2,
+    dir: Chevron,
+    enabled: bool,
+) -> bool {
+    let rect = egui::Rect::from_center_size(center, vec2(NAV_BTN, NAV_BTN));
+    let response = ui.interact(rect, ui.make_persistent_id(key), Sense::click());
+    let hovered = enabled && response.hovered();
+
+    let (bg, ink) = if !enabled {
+        (Color32::from_rgba_unmultiplied(255, 255, 255, 130), TEXT_DISABLED)
+    } else if hovered {
+        (Color32::WHITE, TEXT)
+    } else {
+        (Color32::from_rgba_unmultiplied(255, 255, 255, 235), TEXT_WEAK)
+    };
+    painter.circle_filled(center, NAV_BTN * 0.5, bg);
+
+    let dx = match dir {
+        Chevron::Left => -2.0,
+        Chevron::Right => 2.0,
+    };
+    // 两段线画一个尖角朝指向的 chevron
+    let points = vec![
+        pos2(center.x - dx * 2.0, center.y - 4.0),
+        pos2(center.x + dx, center.y),
+        pos2(center.x - dx * 2.0, center.y + 4.0),
+    ];
+    painter.add(egui::Shape::line(points, Stroke::new(1.6, ink)));
+
+    enabled && response.clicked()
 }
 
 /// 打印时「纸」和「内容」的几何关系，预览照这个画
 pub struct SheetFit {
     /// 纸张尺寸（pt），已经按方向摆正
     pub paper: egui::Vec2,
-    /// 内容在纸上实际占的尺寸（pt），已经按缩放放大/缩小
+    /// 内容在纸上实际占的尺寸（pt），已经按缩放放大/缩小，方向永远是正向
     pub content: egui::Vec2,
-    /// 内容要不要在纸上转 90°（横向纸 + 纵向页）
-    pub rotate: bool,
 }
 
 pub struct PrintForm {
@@ -188,6 +319,10 @@ pub struct PrintForm {
     pub color: ColorMode,
     /// 当前选中的打印机支不支持彩色
     pub color_supported: bool,
+    /// 单面 / 双面
+    pub duplex: Duplex,
+    /// 当前选中的打印机支不支持双面（不支持时只有「单面」能点）
+    pub duplex_supported: bool,
     pub error: Option<String>,
     /// 上一帧量出来的表单自然高度（不含把按钮压到底部的留白），窗口据此算高度
     pub last_height: f32,
@@ -205,6 +340,7 @@ impl PrintForm {
             .or_else(|| printers.first().cloned())
             .unwrap_or_default();
         let color_supported = print::supports_color(&printer);
+        let duplex_supported = print::supports_duplex(&printer);
 
         Self {
             printers,
@@ -224,9 +360,43 @@ impl PrintForm {
             percent: "100".to_owned(),
             color: ColorMode::Color,
             color_supported,
+            duplex: Duplex::Simplex,
+            duplex_supported,
             error: None,
             last_height: 0.0,
         }
+    }
+
+    /// 套用上次用过的选项：打印机还在就用它，别的项按偏好恢复
+    pub fn apply_prefs(&mut self, prefs: &prefs::Prefs) {
+        if let Some(name) = prefs.print_printer.as_ref() {
+            if self.printers.iter().any(|candidate| candidate == name) {
+                self.printer = name.clone();
+                self.color_supported = print::supports_color(&self.printer);
+                self.duplex_supported = print::supports_duplex(&self.printer);
+            }
+        }
+        self.orientation = prefs.print_orientation;
+        self.scale = prefs.print_scale;
+        self.percent = prefs.print_percent.to_string();
+        self.color = prefs.print_color;
+        self.copies = prefs.print_copies.to_string();
+        self.duplex = if self.duplex_supported {
+            prefs.print_duplex
+        } else {
+            Duplex::Simplex
+        };
+    }
+
+    /// 把当前这套选项写回偏好（打印成功时调用）
+    pub fn store_prefs(&self, prefs: &mut prefs::Prefs) {
+        prefs.print_printer = Some(self.printer.clone());
+        prefs.print_orientation = self.orientation;
+        prefs.print_scale = self.scale;
+        prefs.print_percent = self.percent();
+        prefs.print_color = self.color;
+        prefs.print_duplex = self.duplex_mode();
+        prefs.print_copies = self.copies();
     }
 
     /// 份数（非法输入回落到 1）
@@ -307,13 +477,33 @@ impl PrintForm {
         }
     }
 
+    /// 实际生效的双面方式：不支持双面的机器一律按单面走
+    pub fn duplex_mode(&self) -> Duplex {
+        if self.duplex_supported {
+            self.duplex
+        } else {
+            Duplex::Simplex
+        }
+    }
+
+    /// 文件列表变了：只把页码范围打回「全部」，其余选项保留用户当前的选择
+    pub fn refresh_range(&mut self, batch: bool, doc_pages: usize) {
+        self.range = RangeMode::All;
+        self.from = "1".to_owned();
+        self.to = if batch {
+            String::new()
+        } else {
+            doc_pages.max(1).to_string()
+        };
+    }
+
     /// 纸和内容怎么摆：把「方向」和「缩放」换算成纸张比例 + 内容占用尺寸，
     /// 预览靠它跟设置联动（和真正打印时的计算一一对应）
     pub fn sheet_fit(&self, page: egui::Vec2) -> SheetFit {
         let width = page.x.max(1.0);
         let height = page.y.max(1.0);
 
-        // 纸张：方向决定长短边朝哪
+        // 纸张朝哪只由「方向」决定：纵向 = 竖纸，横向 = 横纸，自动 = 跟着页面走
         let landscape = match self.orientation {
             Orientation::Auto => width > height,
             Orientation::Portrait => false,
@@ -326,27 +516,18 @@ impl PrintForm {
             vec2(short, long)
         };
 
-        // 纸和页比例不符 → 内容在纸上转 90° 才铺得开
-        let square = (width - height).abs() < 1.0;
-        let rotate = !square && (width > height) != landscape;
-        let upright = if rotate {
-            vec2(height, width)
-        } else {
-            vec2(width, height)
-        };
-
-        // 可打印区按纸面缩 4%（和驱动给的可打印区域差不多）
+        // 文件内容永远保持正向，绝不跟着纸转：纸和页比例不一致时，
+        // 内容按可打印区等比缩放后居中，剩下的就是纸上的留白
         let printable = vec2(paper.x * 0.96, paper.y * 0.96);
         let factor = match self.scale {
-            Scale::FitPage => (printable.x / upright.x).min(printable.y / upright.y),
+            Scale::FitPage => (printable.x / width).min(printable.y / height),
             Scale::Actual => 1.0,
             Scale::Custom => self.percent() as f32 / 100.0,
         };
 
         SheetFit {
             paper,
-            content: upright * factor,
-            rotate,
+            content: vec2(width, height) * factor,
         }
     }
 
@@ -492,6 +673,24 @@ impl PrintForm {
                     ui,
                     &[(ColorMode::Color, "彩色"), (ColorMode::Mono, "黑白")],
                     &mut self.color,
+                );
+            });
+        }
+
+        // 双面：打印机不支持双面时后两项点不动，只留「单面」
+        {
+            let duplex_supported = self.duplex_supported;
+            ui.horizontal(|ui| {
+                field_label(ui, "双面");
+                segmented_where(
+                    ui,
+                    &[
+                        (Duplex::Simplex, "单面"),
+                        (Duplex::LongEdge, "长边翻转"),
+                        (Duplex::ShortEdge, "短边翻转"),
+                    ],
+                    &mut self.duplex,
+                    |option| option == Duplex::Simplex || duplex_supported,
                 );
             });
         }
@@ -647,6 +846,11 @@ impl PrintForm {
             self.printer = name;
             // 换打印机就重新问一次「支不支持彩色」，色彩那一行跟着出现/消失
             self.color_supported = print::supports_color(&self.printer);
+            // 双面也一样：新机器不支持双面就把选项退回单面
+            self.duplex_supported = print::supports_duplex(&self.printer);
+            if !self.duplex_supported {
+                self.duplex = Duplex::Simplex;
+            }
         }
     }
 }
@@ -664,9 +868,9 @@ fn truncate(text: &str, max_chars: usize) -> String {
     result
 }
 
-/// 表单六个字段行 + 分隔线的基准高度：
+/// 表单六个字段行 + 分隔线的基准高度（含常驻的「双面」一行）：
 /// 开窗时先按它算初始尺寸，之后每帧用 [`PrintForm::natural_height`] 的实测值校正
-pub const BASE_ROWS_H: f32 = 192.0;
+pub const BASE_ROWS_H: f32 = 224.0;
 /// 多一行选项（色彩、自定义范围、自定义缩放的百分比）大约多出来的高度
 pub const EXTRA_ROW_H: f32 = 32.0;
 
@@ -675,8 +879,18 @@ const LABEL_W: f32 = 56.0;
 /// 字段名与右侧控件之间的空白
 const LABEL_GAP: f32 = 10.0;
 
-/// 分段控件：浅灰轨道里一排小按钮，选中项**纯白底** + 细边框 + 蓝字
+/// 分段控件：浅灰轨道里一排小按钮，选中项**纯白底** + 细边框 + 黑字
 fn segmented<T: Copy + PartialEq>(ui: &mut egui::Ui, options: &[(T, &str)], current: &mut T) {
+    segmented_where(ui, options, current, |_| true);
+}
+
+/// 同上，但可以按项禁用（双面选项要靠它灰掉不支持的档位）
+fn segmented_where<T: Copy + PartialEq>(
+    ui: &mut egui::Ui,
+    options: &[(T, &str)],
+    current: &mut T,
+    enabled: impl Fn(T) -> bool,
+) {
     egui::Frame::NONE
         .fill(FIELD_BG)
         .corner_radius(CornerRadius::same(7))
@@ -686,7 +900,10 @@ fn segmented<T: Copy + PartialEq>(ui: &mut egui::Ui, options: &[(T, &str)], curr
                 ui.spacing_mut().item_spacing.x = 2.0;
                 for (value, label) in options {
                     let selected = *current == *value;
-                    let text = egui::RichText::new(*label).size(12.5).color(if selected {
+                    let usable = enabled(*value);
+                    let text = egui::RichText::new(*label).size(12.5).color(if !usable {
+                        theme::TEXT_DISABLED
+                    } else if selected {
                         ACCENT
                     } else {
                         TEXT
@@ -694,16 +911,78 @@ fn segmented<T: Copy + PartialEq>(ui: &mut egui::Ui, options: &[(T, &str)], curr
                     let button = egui::Button::new(text)
                         .min_size(vec2(78.0, 24.0))
                         .corner_radius(CornerRadius::same(5))
-                        .fill(if selected { Color32::WHITE } else { Color32::TRANSPARENT })
+                        .fill(if selected {
+                            Color32::WHITE
+                        } else {
+                            Color32::TRANSPARENT
+                        })
                         .stroke(if selected {
                             Stroke::new(1.0, Color32::from_rgb(0xDA, 0xDA, 0xDA))
                         } else {
                             Stroke::NONE
                         });
-                    if ui.add(button).clicked() && !selected {
+                    let response = ui.add_enabled(usable, button);
+                    if response.clicked() && !selected {
                         *current = *value;
                     }
                 }
             });
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 造一份只用来算几何关系的表单（不碰打印机）
+    fn form(orientation: Orientation, scale: Scale) -> PrintForm {
+        let mut form = PrintForm::new(false, 1);
+        form.orientation = orientation;
+        form.scale = scale;
+        form
+    }
+
+    fn dump(name: &str, page: egui::Vec2, orientation: Orientation) -> SheetFit {
+        let fit = form(orientation, Scale::FitPage).sheet_fit(page);
+        println!(
+            "{name:<28} paper=({:.0},{:.0}) content=({:.0},{:.0})",
+            fit.paper.x, fit.paper.y, fit.content.x, fit.content.y
+        );
+        fit
+    }
+
+    /// 横向页（842×595）：纸跟着方向走，内容永远正向，比例不符就留白
+    #[test]
+    fn landscape_page_fits_both_paper_directions() {
+        let page = vec2(842.0, 595.0);
+
+        let portrait = dump("横页 + 纵向", page, Orientation::Portrait);
+        assert_eq!(portrait.paper, vec2(595.0, 842.0), "纵向纸应该是竖的");
+        // 内容不旋转：按纸宽撑满，高度只占一半左右，上下是留白
+        assert!((portrait.content.x / portrait.paper.x - 0.96).abs() < 0.01);
+        assert!(portrait.content.y < portrait.paper.y * 0.6, "横内容在竖纸上不该铺满高度");
+
+        let landscape = dump("横页 + 横向", page, Orientation::Landscape);
+        assert_eq!(landscape.paper, vec2(842.0, 595.0));
+        assert!((landscape.content.x / landscape.paper.x - 0.96).abs() < 0.01);
+        assert!((landscape.content.y / landscape.paper.y - 0.96).abs() < 0.01);
+
+        let auto = dump("横页 + 自动", page, Orientation::Auto);
+        assert_eq!(auto.paper, landscape.paper);
+    }
+
+    /// 纵向页（595×842）：纵向纸铺满，横向纸按纸高撑满
+    #[test]
+    fn portrait_page_fits_both_paper_directions() {
+        let page = vec2(595.0, 842.0);
+
+        let portrait = dump("竖页 + 纵向", page, Orientation::Portrait);
+        assert_eq!(portrait.paper, vec2(595.0, 842.0));
+        assert!((portrait.content.y / portrait.paper.y - 0.96).abs() < 0.01);
+
+        let landscape = dump("竖页 + 横向", page, Orientation::Landscape);
+        assert_eq!(landscape.paper, vec2(842.0, 595.0));
+        assert!((landscape.content.y / landscape.paper.y - 0.96).abs() < 0.01);
+        assert!(landscape.content.x < landscape.paper.x * 0.6, "竖内容在横纸上不该铺满宽度");
+    }
 }

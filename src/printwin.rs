@@ -19,15 +19,16 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, anyhow};
-use eframe::egui::{self, Margin, vec2};
+use eframe::egui::{self, Align2, Color32, FontId, Margin, Sense, Stroke, pos2, vec2};
 
 use crate::engine::{Engine, PdfDoc};
+use crate::prefs::Prefs;
 use crate::print;
 use crate::printform::{self, FormAction, FormScope, PrintForm};
 use crate::theme::{self, TEXT, TEXT_WEAK};
 
 /// 窗口标题
-const WINDOW_TITLE: &str = "打印 — 咻DO";
+const WINDOW_TITLE: &str = "打印";
 /// 开窗默认宽度：预览 236 + 间距 14 + 表单 366 + 两侧边距
 const WINDOW_WIDTH: f32 = 650.0;
 /// 标题栏高度（标题 + 文件名）：首帧估算值，之后用实测值
@@ -38,8 +39,9 @@ const BOTTOM_H: f32 = 53.0;
 const CENTRAL_PAD: f32 = 16.0;
 /// 预览与表单之间的间距
 const COLUMN_GAP: f32 = 14.0;
-/// 预览面板的最小高度（单文件、表单也矮时的基准）
-const MIN_WINDOW: [f32; 2] = [560.0, 300.0];
+/// 窗口的最小内尺寸：再小表单就排不下（内容要铺满窗口、不允许溢出或外层滚动条），
+/// 高度取 500 刚好装下「5 行文件列表 + 完整表单 + 底部按钮」
+const MIN_WINDOW: [f32; 2] = [560.0, 500.0];
 /// 开窗口前先等这么久没新文件，抓「同一批几乎同时触发」的其他进程
 const COLLECT_QUIET: Duration = Duration::from_millis(120);
 /// 这段等待的总超时，兜住极端情况
@@ -56,6 +58,9 @@ const AUTO_CLOSE: Duration = Duration::from_millis(1400);
 /// 阅读器里的「打印」（`Ctrl+P` / 工具栏）也走这里：它用同一个可执行文件再起一个
 /// `--print` 进程，所以两个入口看到的是**同一个打印窗口**，只有一份实现。
 pub fn launch(args: &[String]) {
+    // 打印页的窗口尺寸、位置和上次的选项都从这里恢复
+    let prefs = Prefs::load();
+
     let mut files: Vec<PathBuf> = Vec::new();
     // 阅读器传进来的「当前页」：页面范围选「当前页」时打的就是它
     let mut current_page = 1usize;
@@ -106,14 +111,30 @@ pub fn launch(args: &[String]) {
     }
 
     let height = window_height(initial_rows_h(), paths.len());
+    // 窗口大小和位置沿用上次的（没有记录才按内容算）
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_min_inner_size(MIN_WINDOW)
+        .with_resizable(true)
+        .with_title(WINDOW_TITLE);
+    match prefs.print_size {
+        Some((width, saved_h)) => {
+            viewport = viewport
+                .with_inner_size([width.max(MIN_WINDOW[0]), saved_h.max(MIN_WINDOW[1])]);
+        }
+        None => viewport = viewport.with_inner_size([WINDOW_WIDTH, height]),
+    }
+    if let Some((x, y)) = prefs.print_pos {
+        viewport = viewport.with_position([x, y]);
+    } else {
+        // 第一次打开打印窗：摆在屏幕正中
+        let inner = prefs.print_size.unwrap_or((WINDOW_WIDTH, height));
+        if let Some((x, y)) = crate::centered_position(inner) {
+            viewport = viewport.with_position([x, y]);
+        }
+    }
+
     let options = eframe::NativeOptions {
-        viewport: crate::appicon::apply(
-            egui::ViewportBuilder::default()
-                .with_inner_size([WINDOW_WIDTH, height])
-                .with_min_inner_size(MIN_WINDOW)
-                .with_resizable(true)
-                .with_title(WINDOW_TITLE),
-        ),
+        viewport: crate::appicon::apply(viewport),
         ..Default::default()
     };
 
@@ -121,7 +142,7 @@ pub fn launch(args: &[String]) {
         WINDOW_TITLE,
         options,
         Box::new(move |cc| {
-            Ok(Box::new(PrintWindow::new(cc, paths, current_page, collector))
+            Ok(Box::new(PrintWindow::new(cc, paths, current_page, collector, prefs))
                 as Box<dyn eframe::App>)
         }),
     );
@@ -148,11 +169,12 @@ fn normalize(paths: &mut Vec<PathBuf>) {
     paths.dedup();
 }
 
-/// 文件列表占的高度（多文件才展开）
+/// 文件列表占的高度（多文件才展开）：固定露 5 行，再多的文件在列表内部滚动，
+/// 所以文件数量不会把窗口越撑越大
 fn list_height(count: usize) -> f32 {
     if count > 1 {
-        // 列表外框 12px 内边距 + 每行 30px，最多露 6 行，再多就在列表内部滚动，末尾留 10px
-        34.0 + (count.min(6) as f32) * 30.0
+        // 外框上下内边距 12px + 固定 5 行
+        12.0 + LIST_VISIBLE_ROWS as f32 * LIST_ROW_H
     } else {
         0.0
     }
@@ -168,42 +190,331 @@ fn window_height(rows_h: f32, count: usize) -> f32 {
     HEADER_H + CENTRAL_PAD + content_height(rows_h, count) + BOTTOM_H
 }
 
-/// 待打印的文件列表：多文件才画。
+/// 文件列表的一行高度
+const LIST_ROW_H: f32 = 22.0;
+/// 文件列表固定露出的行数：再多也不撑窗口，只在列表内部滚动
+const LIST_VISIBLE_ROWS: usize = 5;
+
+/// 拖拽重排时暂存在 egui 数据里的「拖的是第几行」
+fn drag_key() -> egui::Id {
+    egui::Id::new("print-file-list-drag")
+}
+
+/// 文件列表的滚动偏移（像素），拖动/滚轮改它
+fn scroll_key() -> egui::Id {
+    egui::Id::new("print-file-list-scroll")
+}
+
+/// 每行当前的视觉位置（像素），让重排有滑动的过程
+fn anim_key() -> egui::Id {
+    egui::Id::new("print-file-list-anim")
+}
+
+/// 待打印的文件列表：多文件才画。顺序就是打印顺序（从上往下）。
 ///
-/// 列表高度跟着窗口走（`max_height` 是这一列能分给它的高度），最多露 14 行，
-/// 再多就在框内滚动，不会把下面的设置项顶掉。
-fn show_file_list(ui: &mut egui::Ui, paths: &[PathBuf], max_height: f32) {
+/// 行上鼠标移上去会在右侧露出一个 ×，点了把该文件从这次任务里剔掉；
+/// 按住一行上下拖可以调顺序——拖起来的那行跟着鼠标走，其它行实时让出位置，
+/// 松手就按当前落点定序。默认顺序仍按文件名自然序排好。
+///
+/// 列表固定露 [LIST_VISIBLE_ROWS] 行，文件再多也不撑大窗口，只在框内滚动；
+/// 窗口被拖矮时按 `rows` 少露几行，保证内容始终填满窗口、不顶出外层滚动条。
+///
+/// 返回 `true` 表示这一帧改过列表（删了文件或换了顺序），调用方要顺手
+/// 清掉预览缓存、重新计算窗口高度。
+fn show_file_list(ui: &mut egui::Ui, paths: &mut Vec<PathBuf>, rows: usize) -> bool {
     if paths.len() <= 1 {
-        return;
+        // 单文件不画列表，顺手清掉滚动位置，下次多文件从顶部开始
+        ui.data_mut(|data| data.remove::<f32>(scroll_key()));
+        ui.data_mut(|data| data.remove::<Vec<f32>>(anim_key()));
+        return false;
     }
+
+    let mut changed = false;
+    let mut remove: Option<usize> = None;
+    let mut move_op: Option<(usize, usize)> = None;
+
     egui::Frame::NONE
         .fill(theme::FIELD_BG)
-        .stroke(egui::Stroke::new(1.0, theme::DIVIDER))
+        .stroke(Stroke::new(1.0, theme::DIVIDER))
         .corner_radius(egui::CornerRadius::same(6))
         .inner_margin(Margin::symmetric(8, 6))
         .show(ui, |ui| {
-            let rows = ((max_height - 12.0) / 22.0).floor().clamp(2.0, 14.0);
-            egui::ScrollArea::vertical()
-                .max_height(rows * 22.0)
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    for (index, path) in paths.iter().enumerate() {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new(format!("{}.", index + 1))
-                                    .size(12.0)
-                                    .color(theme::TEXT_DISABLED),
-                            );
-                            ui.label(
-                                egui::RichText::new(crate::file_label(path))
-                                    .size(12.5)
-                                    .color(TEXT),
-                            );
-                        });
+            let count = paths.len();
+            let width = ui.available_width();
+            let rows = rows.clamp(1, LIST_VISIBLE_ROWS);
+            let list_h = rows as f32 * LIST_ROW_H;
+            let (area, _) = ui.allocate_exact_size(vec2(width, list_h), Sense::hover());
+            let content_h = count as f32 * LIST_ROW_H;
+            let max_scroll = (content_h - list_h).max(0.0);
+
+            let (pressed, released, pointer, wheel) = ui.input(|input| {
+                (
+                    input.pointer.any_pressed(),
+                    input.pointer.any_released(),
+                    input.pointer.interact_pos(),
+                    input.smooth_scroll_delta.y,
+                )
+            });
+
+            let mut scroll = ui
+                .data(|data| data.get_temp::<f32>(scroll_key()))
+                .unwrap_or(0.0);
+            let mut dragging = ui.data(|data| data.get_temp::<usize>(drag_key()));
+            let over_list = pointer.map(|pos| area.contains(pos)).unwrap_or(false);
+
+            // 滚轮滚的是这个列表本身（列表外面才滚整页）
+            if over_list && dragging.is_none() && wheel.abs() > 0.0 {
+                scroll -= wheel;
+                ui.ctx().request_repaint();
+            }
+            // 拖到列表上下边缘时自动滚动，能一路拖到看不见的位置
+            if dragging.is_some() {
+                if let Some(pos) = pointer {
+                    if area.contains(pos) {
+                        if pos.y < area.top() + 8.0 {
+                            scroll -= 7.0;
+                            ui.ctx().request_repaint();
+                        } else if pos.y > area.bottom() - 8.0 {
+                            scroll += 7.0;
+                            ui.ctx().request_repaint();
+                        }
                     }
-                });
+                }
+            }
+            scroll = scroll.clamp(0.0, max_scroll);
+            ui.data_mut(|data| data.insert_temp(scroll_key(), scroll));
+
+            // 拖动中先把「松手会变成的顺序」算出来，其它行按它实时让位
+            let content_y = pointer.map(|pos| pos.y - area.top() + scroll).unwrap_or(0.0);
+            let slot = ((content_y / LIST_ROW_H).round() as i64).clamp(0, (count - 1) as i64) as usize;
+            let mut order: Vec<usize> = (0..count).collect();
+            if let Some(from) = dragging {
+                order.remove(from);
+                order.insert(slot.min(count - 1), from);
+            }
+
+            // 每行当前的视觉位置（像素），向目标位置缓动出滑动动画
+            let mut anim = ui
+                .data(|data| data.get_temp::<Vec<f32>>(anim_key()))
+                .unwrap_or_default();
+            if anim.len() != count {
+                anim = (0..count).map(|index| index as f32 * LIST_ROW_H).collect();
+            }
+            let mut settling = false;
+            for index in 0..count {
+                if Some(index) == dragging {
+                    // 拖起来的那行直接跟手，松手后才滑回自己的位置
+                    anim[index] =
+                        (content_y - LIST_ROW_H * 0.5).clamp(0.0, (content_h - LIST_ROW_H).max(0.0));
+                    continue;
+                }
+                let target = order
+                    .iter()
+                    .position(|&item| item == index)
+                    .unwrap_or(index) as f32
+                    * LIST_ROW_H;
+                let delta = target - anim[index];
+                if delta.abs() > 0.35 {
+                    anim[index] += delta * 0.35;
+                    settling = true;
+                } else {
+                    anim[index] = target;
+                }
+            }
+            ui.data_mut(|data| data.insert_temp(anim_key(), anim.clone()));
+            if settling || dragging.is_some() {
+                ui.ctx().request_repaint();
+            }
+
+            let painter = ui.painter().with_clip_rect(area);
+            // 内容超出时右边留一条细轨道给滚动滑块
+            let bar_w = if max_scroll > 0.0 { 5.0 } else { 0.0 };
+            let row_w = (width - bar_w).max(40.0);
+
+            let mut row_rects: Vec<egui::Rect> = Vec::with_capacity(count);
+            for index in 0..count {
+                let top = area.top() + anim[index] - scroll;
+                row_rects.push(egui::Rect::from_min_size(
+                    pos2(area.left(), top),
+                    vec2(row_w, LIST_ROW_H),
+                ));
+            }
+
+            let mut animating = dragging.is_some();
+            for index in 0..count {
+                let rect = row_rects[index];
+                // 滚出可视区的行不参与交互，但还是留个 rect 供落点判断
+                if !rect.intersects(area) {
+                    continue;
+                }
+                let close_rect = egui::Rect::from_center_size(
+                    pos2(rect.right() - 13.0, rect.center().y),
+                    vec2(18.0, 18.0),
+                );
+                let drag_rect = egui::Rect::from_min_max(
+                    rect.min,
+                    pos2(close_rect.left() - 4.0, rect.max.y),
+                );
+                let row = ui.interact(
+                    drag_rect,
+                    ui.id().with(("file-row", index)),
+                    Sense::click_and_drag(),
+                );
+                let close = ui.interact(
+                    close_rect,
+                    ui.id().with(("file-remove", index)),
+                    Sense::click(),
+                );
+
+                // 是不是「在这一行按下的」：按下那一刻起持续为真，直到松手。
+                // 两个判据任一成立即可——egui 的按下状态，或者按下的位置正好落在拖拽区里
+                let pressed_here = pointer
+                    .map(|pos| drag_rect.contains(pos) && !close_rect.contains(pos))
+                    .unwrap_or(false);
+                if dragging.is_none() && (row.is_pointer_button_down_on() || (pressed && pressed_here))
+                {
+                    dragging = Some(index);
+                    ui.data_mut(|data| data.insert_temp(drag_key(), index));
+                    animating = true;
+                }
+
+                let is_source = dragging == Some(index);
+                if is_source {
+                    // 提起来的那行：白底 + 一圈淡边，像浮在列表上面
+                    painter.rect_filled(rect.shrink(1.5), egui::CornerRadius::same(4), Color32::WHITE);
+                    painter.rect_stroke(
+                        rect.shrink(1.5),
+                        egui::CornerRadius::same(4),
+                        Stroke::new(1.0, theme::DIVIDER),
+                        egui::StrokeKind::Inside,
+                    );
+                } else if row.hovered() || close.hovered() {
+                    painter.rect_filled(rect, egui::CornerRadius::same(4), Color32::WHITE);
+                }
+
+                // 序号：拖拽中把被拖的那行换成三点，像列表在「提起来」
+                let number = if is_source {
+                    "⋮".to_owned()
+                } else {
+                    format!("{}.", index + 1)
+                };
+                let mut text_left = rect.left() + 4.0;
+                painter.text(
+                    pos2(text_left, rect.center().y),
+                    Align2::LEFT_CENTER,
+                    number,
+                    FontId::proportional(12.0),
+                    theme::TEXT_DISABLED,
+                );
+                text_left += 20.0;
+
+                // 文件名：留出右侧 × 的位置，太长就截断
+                let name_right = rect.right() - 22.0;
+                let available = (name_right - text_left).max(10.0);
+                let mut name = crate::file_label(&paths[index]);
+                let galley = painter.layout(
+                    name.clone(),
+                    FontId::proportional(12.5),
+                    TEXT,
+                    available,
+                );
+                if galley.size().x >= available - 0.5 {
+                    // 放不下就贪心地砍尾巴，保证末尾有省略号
+                    while !name.is_empty() {
+                        name.pop();
+                        let candidate = format!("{name}…");
+                        let g = painter.layout_no_wrap(
+                            candidate.clone(),
+                            FontId::proportional(12.5),
+                            TEXT,
+                        );
+                        if g.size().x <= available {
+                            break;
+                        }
+                    }
+                    name.push('…');
+                }
+                painter.text(
+                    pos2(text_left, rect.center().y),
+                    Align2::LEFT_CENTER,
+                    name,
+                    FontId::proportional(12.5),
+                    TEXT,
+                );
+
+                // 右侧的 ×：鼠标在这一行上才露出来（正在拖的那行不显示）
+                if !is_source && (row.hovered() || close.hovered()) {
+                    if close.hovered() {
+                        painter.circle_filled(close_rect.center(), 8.0, Color32::WHITE);
+                    }
+                    let ink = if close.hovered() { TEXT } else { TEXT_WEAK };
+                    let c = close_rect.center();
+                    let r = 3.4;
+                    let stroke = Stroke::new(1.4, ink);
+                    painter.line_segment(
+                        [pos2(c.x - r, c.y - r), pos2(c.x + r, c.y + r)],
+                        stroke,
+                    );
+                    painter.line_segment(
+                        [pos2(c.x - r, c.y + r), pos2(c.x + r, c.y - r)],
+                        stroke,
+                    );
+                }
+                if close.clicked() {
+                    remove = Some(index);
+                }
+            }
+
+            // 右侧滚动滑块：只在内容超出时出现
+            if max_scroll > 0.0 {
+                let track_x = area.right() - 2.5;
+                let thumb_h = (list_h * list_h / content_h).clamp(18.0, list_h);
+                let t = if max_scroll > 0.0 { scroll / max_scroll } else { 0.0 };
+                let thumb_top = area.top() + t * (list_h - thumb_h);
+                painter.rect_filled(
+                    egui::Rect::from_min_size(
+                        pos2(track_x - 2.0, thumb_top),
+                        vec2(4.0, thumb_h),
+                    ),
+                    2.0,
+                    theme::TEXT_DISABLED,
+                );
+            }
+
+            // 松手：按当前落点定序（拖动过程中算出的 order 就是结果）
+            if released {
+                if let Some(from) = dragging {
+                    let landing = order.iter().position(|&item| item == from).unwrap_or(from);
+                    if landing != from {
+                        move_op = Some((from, landing));
+                    }
+                }
+                // 清掉暂存状态，下一帧读到的就是 None
+                ui.data_mut(|data| data.remove::<usize>(drag_key()));
+            }
+            if animating {
+                ui.ctx().request_repaint();
+            }
+
+            if let Some(index) = remove {
+                if paths.len() > 1 {
+                    paths.remove(index);
+                    changed = true;
+                    ui.data_mut(|data| data.remove::<Vec<f32>>(anim_key()));
+                }
+            }
+            // 拖拽的结果放到循环外执行，收敛掉修改列表的可变借用
+            if let Some((from, slot)) = move_op {
+                if from < paths.len() {
+                    let moved = paths.remove(from);
+                    paths.insert(slot.min(paths.len()), moved);
+                    changed = true;
+                    ui.data_mut(|data| data.remove::<Vec<f32>>(anim_key()));
+                }
+            }
         });
     ui.add_space(10.0);
+    changed
 }
 
 /// 打印进度（每帧推进一个文件，和阅读器里的批量打印同一个套路）
@@ -246,6 +557,13 @@ struct PrintWindow {
     preview: printform::Preview,
     /// 预览当前打开的那份文档，换文件/开打时释放
     preview_doc: Option<PdfDoc>,
+    /// 预览看的是第几个文件（0 基，批量打印时可以左右切）
+    preview_file: usize,
+    /// 预览看的是这个文件的第几页（0 基，跟着「页面范围」的起始页走）
+    preview_page: usize,
+    /// 用户是否自己动过文件列表（删过文件或拖过顺序）。
+    /// 动过之后新来的文件只往后追加，不再按文件名重排，免得打乱他排好的顺序
+    list_manual: bool,
     /// pdfium 引擎：预览要它，打印也复用它，只加载一次
     engine: Option<Engine>,
     engine_tried: bool,
@@ -254,6 +572,10 @@ struct PrintWindow {
     collector: Option<Collector>,
     /// 下次扫队列的时间点
     next_scan: Instant,
+    /// 偏好：窗口尺寸/位置和上次的打印选项都记在这里
+    prefs: Prefs,
+    /// 上次把窗口几何写盘的时刻（节流用，别每帧都写文件）
+    last_persist: Instant,
 }
 
 impl PrintWindow {
@@ -262,6 +584,7 @@ impl PrintWindow {
         paths: Vec<PathBuf>,
         current_page: usize,
         collector: Collector,
+        prefs: Prefs,
     ) -> Self {
         crate::install_fonts(&cc.egui_ctx);
         theme::apply(&cc.egui_ctx);
@@ -269,25 +592,90 @@ impl PrintWindow {
 
         let batch_count = paths.len();
         let batch = batch_count > 1;
+        // 上次用过的打印机 / 方向 / 缩放 / 色彩 / 双面 / 份数
+        let mut form = PrintForm::new(batch, 1);
+        form.apply_prefs(&prefs);
+        // 有记录尺寸就不再按内容自动改高度，尊重用户上次拉的大小
+        let saved_height = prefs.print_size.map(|(_, height)| height);
+        // 首屏预览和以前一样，落在「这次要打的第一页」上
+        let first_page = form.first_page(current_page).saturating_sub(1);
         Self {
-            form: PrintForm::new(batch, 1),
+            form,
             paths,
             current_page,
             rows_h: initial_rows_h(),
             header_h: HEADER_H,
             bottom_h: BOTTOM_H,
-            auto_size: true,
-            requested_h: window_height(initial_rows_h(), batch_count),
+            auto_size: saved_height.is_none(),
+            requested_h: saved_height.unwrap_or(window_height(initial_rows_h(), batch_count)),
             settle: 4,
             run: None,
             report: None,
             preview: printform::Preview::default(),
             preview_doc: None,
+            preview_file: 0,
+            preview_page: first_page,
+            list_manual: false,
             engine: None,
             engine_tried: false,
             engine_error: None,
             collector: Some(collector),
             next_scan: Instant::now() + SCAN_INTERVAL,
+            prefs,
+            last_persist: Instant::now(),
+        }
+    }
+
+    /// 窗口被拖大拖小、挪了位置就记下来（1.2 秒一次，别每帧写盘）
+    fn persist_window(&mut self, ctx: &egui::Context) {
+        let now = Instant::now();
+        if now.duration_since(self.last_persist) < Duration::from_millis(1200) {
+            return;
+        }
+        let Some(inner) = ctx.input(|input| input.viewport().inner_rect) else {
+            return;
+        };
+        let outer = ctx.input(|input| input.viewport().outer_rect);
+        let size = (inner.width(), inner.height());
+        if size.0 < 1.0 || size.1 < 1.0 {
+            return;
+        }
+        let pos = outer.map_or(inner.min, |rect| rect.min);
+        let pos = (pos.x, pos.y);
+        let changed = self
+            .prefs
+            .print_size
+            .map_or(true, |old| (old.0 - size.0).abs() > 0.5 || (old.1 - size.1).abs() > 0.5)
+            || self
+                .prefs
+                .print_pos
+                .map_or(true, |old| (old.0 - pos.0).abs() > 0.5 || (old.1 - pos.1).abs() > 0.5);
+        // 打印机、方向、缩放、颜色、双面这些选项也要记住：
+        // 用户可能只是调好设置就关掉窗口，下次再打开应当还是他挑的那套
+        let mut options = self.prefs.clone();
+        self.form.store_prefs(&mut options);
+        let options_changed = options.print_printer != self.prefs.print_printer
+            || options.print_orientation != self.prefs.print_orientation
+            || options.print_scale != self.prefs.print_scale
+            || options.print_percent != self.prefs.print_percent
+            || options.print_color != self.prefs.print_color
+            || options.print_duplex != self.prefs.print_duplex
+            || options.print_copies != self.prefs.print_copies;
+        if options_changed {
+            self.prefs.print_printer = options.print_printer;
+            self.prefs.print_orientation = options.print_orientation;
+            self.prefs.print_scale = options.print_scale;
+            self.prefs.print_percent = options.print_percent;
+            self.prefs.print_color = options.print_color;
+            self.prefs.print_duplex = options.print_duplex;
+            self.prefs.print_copies = options.print_copies;
+        }
+        if changed || options_changed {
+            if changed {
+                self.prefs.remember_print_window(size, pos);
+            }
+            self.prefs.save();
+            self.last_persist = now;
         }
     }
 
@@ -330,12 +718,15 @@ impl PrintWindow {
         }
     }
 
-    /// 预览「这次要打的第一页」——多文件时预览列表里的第一个文件
+    /// 预览当前要看的那一页：始终跟着「页面范围」的起始页（预览只显示一页，
+    /// 想看别的页就改页码范围）；换文件用左右的箭头或滚轮
     fn ensure_preview(&mut self, ctx: &egui::Context) {
-        let first_page = self.form.first_page(self.current_page);
-        let Some(path) = self.paths.first().cloned() else {
+        if self.paths.is_empty() {
             return;
-        };
+        }
+        self.preview_file = self.preview_file.min(self.paths.len() - 1);
+        self.preview_page = self.form.first_page(self.current_page).saturating_sub(1);
+        let path = self.paths[self.preview_file].clone();
 
         if self.preview_doc.as_ref().map(|doc| doc.path.as_path()) != Some(path.as_path()) {
             self.preview_doc = None;
@@ -346,8 +737,26 @@ impl PrintWindow {
             self.preview.reset();
         }
         if let Some(doc) = self.preview_doc.as_ref() {
-            self.preview.ensure(ctx, doc, first_page);
+            let page = self.preview_page.min(doc.page_count.saturating_sub(1));
+            self.preview_page = page;
+            self.preview.ensure(ctx, doc, page);
         }
+    }
+
+    /// 预览换文件：循环切换（上一份 / 下一份）
+    fn step_preview(&mut self, step: printform::PreviewStep) {
+        use printform::PreviewStep;
+        let count = self.paths.len();
+        if count <= 1 {
+            return;
+        }
+        let delta = match step {
+            PreviewStep::NextFile => 1,
+            PreviewStep::PrevFile => count - 1,
+        };
+        self.preview_file = (self.preview_file + delta) % count;
+        self.preview_doc = None;
+        self.preview.reset();
     }
 
     /// 副标题只用来标出「要打哪个文件」；多文件时列表已经说明了，就不再写提示
@@ -389,8 +798,12 @@ impl PrintWindow {
             }
         }
         if self.paths.len() != before {
-            normalize(&mut self.paths);
-            self.form = PrintForm::new(self.paths.len() > 1, 1);
+            // 用户自己删过文件 / 拖过顺序的话，新来的只往后追加，不重排
+            if !self.list_manual {
+                normalize(&mut self.paths);
+            }
+            // 只重置页码范围，其余选项保持用户此刻的选择
+            self.form.refresh_range(self.paths.len() > 1, 1);
             self.preview_doc = None;
             self.preview.reset();
             // 新文件会让文件列表变高，交给 auto_fit 去调窗口尺寸
@@ -405,6 +818,9 @@ impl PrintWindow {
             return;
         }
         self.form.error = None;
+        // 开打前把这套选项记下来，下次开打印页直接沿用
+        self.form.store_prefs(&mut self.prefs);
+        self.prefs.save();
         // 开打了就不再收新文件，同时放开互斥量，别挡住下一次打印
         self.collector = None;
         let _ = ctx;
@@ -460,6 +876,7 @@ impl PrintWindow {
                     percent: self.form.percent(),
                     orientation: self.form.orientation,
                     color: self.form.color_mode(),
+                    duplex: self.form.duplex_mode(),
                 };
                 print::print(&doc, &job)
             }),
@@ -550,6 +967,7 @@ impl eframe::App for PrintWindow {
         self.show_header(ui);
         let action = self.show_bottom(&ctx, ui);
         self.track_resize(&ctx);
+        self.persist_window(&ctx);
 
         egui::CentralPanel::default()
             .frame(
@@ -644,6 +1062,22 @@ impl eframe::App for PrintWindow {
 
                 // 配置阶段：左预览、右侧列表 + 表单
                 self.ensure_preview(&ctx);
+                // PageUp / PageDown 在预览的文件之间切换
+                let (prev_key, next_key) = ctx.input(|input| {
+                    (
+                        input.key_pressed(egui::Key::PageUp),
+                        input.key_pressed(egui::Key::PageDown),
+                    )
+                });
+                if prev_key || next_key {
+                    let direction = if next_key {
+                        printform::PreviewStep::NextFile
+                    } else {
+                        printform::PreviewStep::PrevFile
+                    };
+                    self.step_preview(direction);
+                    self.ensure_preview(&ctx);
+                }
                 // 表单自然高度用上一帧的实测值：色彩行出现、范围展开时会跟着变
                 if self.form.natural_height() > 0.0 {
                     self.rows_h = self.form.natural_height();
@@ -654,39 +1088,68 @@ impl eframe::App for PrintWindow {
                 self.auto_fit(&ctx, content);
 
                 // 窗口多大就用多大：预览吃掉剩余宽度和全部高度，表单列固定宽。
-                // 窗口被拖得比内容还小时整块可滚动，按钮永远钉在窗口底部不会丢。
+                // 内容永远铺满窗口、不顶出外层滚动条——太矮时把文件列表少露几行，
+                // 列表内部自己滚动，其余都在可用高度里排布。
                 let avail = ui.available_size();
-                let height = avail.y.max(content);
+                let height = avail.y.max(1.0);
 
                 let scope = self.scope();
-                let preview = &self.preview;
-                let paths = &self.paths;
+                let nav = printform::PreviewNav {
+                    file_index: self.preview_file,
+                    file_count: self.paths.len(),
+                };
+                let mut step = None;
+                let mut list_changed = false;
+                let preview = &mut self.preview;
+                let paths = &mut self.paths;
                 let form = &mut self.form;
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        // 宽度在滚动区里量：需要竖向滚动条时会自动扣掉它的宽度
-                        let row_w = ui.available_width();
-                        let form_w = printform::FORM_W.min((row_w - COLUMN_GAP - 140.0).max(180.0));
-                        let preview_w = (row_w - COLUMN_GAP - form_w).max(120.0);
-                        ui.set_min_height(height);
-                        ui.horizontal_top(|ui| {
-                            // 两栏之间只用下面那个 add_space 控制间距，别叠加默认 item 间距
-                            ui.spacing_mut().item_spacing.x = 0.0;
-                            preview.show(ui, vec2(preview_w, height), form);
-                            ui.add_space(COLUMN_GAP);
-                            ui.allocate_ui_with_layout(
-                                vec2(form_w, height),
-                                egui::Layout::top_down(egui::Align::Min),
-                                |ui| {
-                                    ui.set_width(form_w);
-                                    let list_max = (height * 0.45).max(66.0);
-                                    show_file_list(ui, paths, list_max);
-                                    form.ui(ui, &scope);
-                                },
-                            );
-                        });
-                    });
+                let row_w = ui.available_width();
+                let form_w = printform::FORM_W.min((row_w - COLUMN_GAP - 140.0).max(180.0));
+                let preview_w = (row_w - COLUMN_GAP - form_w).max(120.0);
+                // 右栏先留出列表外框（上下内边距 12）与列表和表单之间那 10px，
+                // 表单按上一帧实测的自然高度，剩下的高度能放几行就露几行
+                let list_rows = if paths.len() > 1 {
+                    let spare = height - self.rows_h - 12.0 - 10.0;
+                    (spare / LIST_ROW_H).floor().clamp(1.0, LIST_VISIBLE_ROWS as f32) as usize
+                } else {
+                    LIST_VISIBLE_ROWS
+                };
+                ui.set_min_height(height);
+                ui.horizontal_top(|ui| {
+                    // 两栏之间只用下面那个 add_space 控制间距，别叠加默认 item 间距
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    if let Some(direction) = preview.show(ui, vec2(preview_w, height), form, nav) {
+                        step = Some(direction);
+                    }
+                    ui.add_space(COLUMN_GAP);
+                    ui.allocate_ui_with_layout(
+                        vec2(form_w, height),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.set_width(form_w);
+                            if show_file_list(ui, paths, list_rows) {
+                                list_changed = true;
+                            }
+                            form.ui(ui, &scope);
+                        },
+                    );
+                });
+
+                // 预览里点了箭头：换文件，下一帧重新渲染
+                if let Some(direction) = step {
+                    self.step_preview(direction);
+                    ctx.request_repaint();
+                }
+                // 列表里删了文件或拖过顺序：记为「用户自己排过」，并把预览挪到有效文件上
+                if list_changed {
+                    self.list_manual = true;
+                    self.preview_file = self.preview_file.min(self.paths.len().saturating_sub(1));
+                    self.preview_doc = None;
+                    self.preview.reset();
+                    self.form.refresh_range(self.paths.len() > 1, self.current_page);
+                    self.ensure_preview(&ctx);
+                    ctx.request_repaint();
+                }
             });
 
         match action {

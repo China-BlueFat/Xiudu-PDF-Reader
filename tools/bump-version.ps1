@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-    提交前自动升版本号：改到源码/资源时把 minor 位 +1（1.0.0 -> 1.1.0）。
+    提交前自动升版本号：改到源码/资源时把 patch 位 +1（1.2.0 -> 1.2.1）。
 
 .DESCRIPTION
     由 .githooks/pre-commit 自动调用，也可以手动跑：
@@ -9,9 +9,9 @@
         pwsh tools/bump-version.ps1 -Force     # 强制升一级
 
     规则：
-      - 暂存区里有 src/、assets/、installer/、tools/、build.rs、Cargo.toml 之一 -> minor +1，patch 归零
+      - 暂存区里有 src/、assets/、installer/、tools/、build.rs、Cargo.toml 之一 -> patch +1
       - 只动 README/docs/.gitignore/.github 这类文档与配置 -> 版本号保持不变
-      - major 位永远不动，由人工在 Cargo.toml 里改
+      - major 与 minor 位永远不动，由人工在 Cargo.toml 里改（1.2.1 -> 1.3.0 / 2.0.0）
 
     三个地方要一起改，否则安装包名、exe 版本信息会和 tag 对不上：
       Cargo.toml（package.version）、Cargo.lock（本项目条目）、installer/xiudo.iss（AppVersion）
@@ -64,8 +64,9 @@ if (-not $match.Success) { throw "Cargo.toml 里没找到 package.version" }
 
 $major = [int]$match.Groups[1].Value
 $minor = [int]$match.Groups[2].Value
-$oldVersion = "$major.$minor.$($match.Groups[3].Value)"
-$newVersion = "$major.$($minor + 1).0"
+$patch = [int]$match.Groups[3].Value
+$oldVersion = "$major.$minor.$patch"
+$newVersion = "$major.$minor.$($patch + 1)"
 
 # Cargo.toml：只替换 [package] 段里那一处
 $reCargo = New-Object regex '(?m)^version = "\d+\.\d+\.\d+"'
@@ -96,4 +97,4 @@ git add -- $cargoPath
 if (Test-Path $lockPath) { git add -- $lockPath }
 if (Test-Path $issPath) { git add -- $issPath }
 
-Write-Host "bump-version：$oldVersion -> $newVersion（minor +1）"
+Write-Host "bump-version：$oldVersion -> $newVersion（patch +1）"
