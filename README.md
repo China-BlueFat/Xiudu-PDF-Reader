@@ -1,4 +1,4 @@
-# 咻DO · Rust PDF 阅读器
+# 咻Do · Rust PDF 阅读器
 
 > 咻的一下就好了。
 
@@ -19,7 +19,7 @@
 | 夜间反色 | 一键把页面内容反相成黑底白字，画布背景同步变暗（界面始终保持浅色） |
 | 导出 | 工具栏下载图标或 `Ctrl+E`，把当前页导出为 PNG（按页面尺寸 2 倍像素渲染，约 144 DPI） |
 | 打印 | 工具栏打印机图标或 `Ctrl+P`：打开**和资源管理器右键「打印」完全同一个**打印窗口（独立进程、不调系统打印对话框），左侧是即将输出的页面预览，右侧选打印机、份数、页码范围、**方向（自动 / 纵向 / 横向）**、**缩放（适合页面 / 实际大小 / 自定义百分比）**与**彩色 / 黑白（仅彩色打印机才出现）**，再逐页光栅化后走 GDI 打印管线输出 |
-| 批量打印 | **在 Windows 资源管理器里**多选 PDF → 右键「打印」→ 弹出独立的打印窗口，按文件名自然排序逐个输出；不打开阅读器主窗口，左侧预览可用左右箭头在文件之间切换，文件列表可点 × 剔除、可拖动改打印顺序 |
+| 批量打印 | **在 Windows 资源管理器里**多选 PDF → 右键「打印」→ 弹出独立的打印窗口，按文件名自然排序逐个输出；不打开阅读器主窗口，左侧预览可用左右箭头在文件之间切换，点文件名也能让预览切过去，文件列表可点 × 剔除、可拖动改打印顺序 |
 | 复制文字 | `Ctrl+C` 或右键画布，复制当前页全部文本 |
 | 记忆 | 记住上次打开的文件、页码与反色设置 |
 | 命令行自检 | `--render` 无界面渲染单页为 PNG；`--info` 打印页数、页面尺寸、书签与搜索命中 |
@@ -78,31 +78,31 @@
 
 2. 在资源管理器里选中若干个 PDF（`Ctrl` 点选、框选、`Ctrl+A` 都行），右键 →「打印」。
 
-3. 弹出一个 **650px 宽的独立小窗口**（标题就两个字「打印」，可自由拖动缩放）：左边是第一个文件的页面预览（和单份打印是同一块预览、同一套设置联动），右边是文件名列表 + 打印设置，底部是「取消 / 打印」，不会打开阅读器主窗口（预览只栅格化一页缩略图，不进入阅读界面）。预览自带导航：**左右两侧的圆箭头切换文件**，左下角标「第几个 / 共几个文件」；也可以用鼠标滚轮、`PageUp`/`PageDown` 切换要预览的文件。点「打印」后按列表顺序从上往下逐个文件输出，全部完成后自动关窗；有失败文件则列出错误并留一个「关闭」按钮。
+3. 弹出一个 **650px 宽的独立小窗口**（标题栏是软件名「咻Do」，可自由拖动缩放）：左边是第一个文件的页面预览（和单份打印是同一块预览、同一套设置联动），右边是文件名列表 + 打印设置，底部是「取消 / 打印」，不会打开阅读器主窗口（预览只栅格化一页缩略图，不进入阅读界面）。预览自带导航：**左右两侧的圆箭头切换文件**，左下角标「第几个 / 共几个文件」；也可以用鼠标滚轮、`PageUp`/`PageDown` 切换要预览的文件。点「打印」后按列表顺序从上往下逐个文件输出，全部完成后自动关窗；有失败文件则列出错误并留一个「关闭」按钮。
 
 ![批量打印窗口](docs/batch-print.png)
 
-列表可以改：鼠标移到某一行，右侧出现 **×**，点它就把这个文件从本次打印任务里剔除（不动磁盘上的文件）；按住一行的文件名上下拖动，拖起来的那行跟着鼠标走，其它行会实时让开位置（带缓动动画），松手就落在当前位置。列表**固定只露 5 行**，文件再多也不会把窗口撑大，在框内滚轮滚动查看（右侧有细滚动条）；拖到列表上下边缘时会自动滚动。只要删过或拖过，后来再追加进队列的文件只会排在末尾，不会把你手排的顺序重新按名字打乱。
+列表可以改：鼠标移到某一行，右侧出现 **×**，点它就把这个文件从本次打印任务里剔除（不动磁盘上的文件）；单击某一行就把左边预览换成这个文件；按住一行的文件名上下拖动（挪过 egui 的拖拽阈值才算拖）才会改顺序——拖起来的那行跟着鼠标走，其它行会实时让开位置（带缓动动画），松手就落在当前位置，预览也跟着同一个文件走到新位置。列表**固定只露 5 行**，文件再多也不会把窗口撑大，在框内滚轮滚动查看（右侧有细滚动条）；拖到列表上下边缘时会自动滚动。只要删过或拖过，后来再追加进队列的文件只会排在末尾，不会把你手排的顺序重新按名字打乱。
 
 初始顺序（以及没手动改过时的顺序）按文件名的自然序：`第2章` 排在 `第10章` 前面，`附录A` 这类文本名排最后（数字段按数值比较，不是纯字典序），打印时从上往下依次输出。
 
 ### 文件关联与图标
 
-`--install-shell` 除了右键菜单，还会把咻DO 登记成 `.pdf` 的打开方式，并把 `.pdf` 的文件图标换成专属图标（`assets/pdf-file.ico`，9 个尺寸 16–256，运行时落到 `%LOCALAPPDATA%\rust-pdf-reader\pdf-file.ico`）。**程序自己的图标不变**，还是那个「咻DO」字标。
+`--install-shell` 除了右键菜单，还会把咻Do 登记成 `.pdf` 的打开方式，并把 `.pdf` 的文件图标换成专属图标（`assets/pdf-file.ico`，9 个尺寸 16–256，运行时落到 `%LOCALAPPDATA%\rust-pdf-reader\pdf-file.ico`）。**程序自己的图标不变**，还是那个「咻Do」字标。
 
 写的位置（都在 `HKCU`，不需要管理员）：
 
 | 注册表 | 作用 |
 | --- | --- |
-| `Software\Classes\Applications\rust-pdf-reader.exe` | 应用条目：`FriendlyAppName`「咻DO」、`SupportedTypes=.pdf`、`DefaultIcon`、`shell\open\command` |
-| `Software\Classes\Xiudu.Pdf\DefaultIcon` | ProgID 的图标，`.pdf` 设成默认后显示的就是它 |
+| `Software\Classes\Applications\rust-pdf-reader.exe` | 应用条目：`FriendlyAppName`「咻Do」、`SupportedTypes=.pdf`、`DefaultIcon`、`shell\open\command` |
+| `Software\Classes\Xiudo.Pdf\DefaultIcon` | ProgID 的图标，`.pdf` 设成默认后显示的就是它 |
 | `Software\Classes\.pdf\OpenWithProgids` | 「打开方式」候选 |
-| `Software\Xiudu.Pdf\Capabilities` + `Software\RegisteredApplications` | 「设置 → 默认应用」里能按文件类型选咻DO |
+| `Software\Xiudo.Pdf\Capabilities` + `Software\RegisteredApplications` | 「设置 → 默认应用」里能按文件类型选咻Do |
 
 两点实机踩到的限制：
 
 - **本机会拦 `Classes\<ProgID>\shell\open\command`**（错误码 5，安全软件/策略保护，`reg add` 也写不进去），但 `Classes\Applications\<exe>\shell\open\command` 放行 —— 所以真正负责启动的是应用条目，ProgID 只负责类型名和图标。`src/reg.rs` 写值先按「写值 + 建子键」申请权限，被拒再退到只写值，这样系统托管的 `.pdf\OpenWithProgids` 也能写进去。
-- **「默认程序」没法由程序硬写**：Windows 的 `UserChoice` 带哈希校验，绕过会被系统重置。所以第一次要在资源管理器里右键任意 PDF →「打开方式」→ 选「咻DO」（或到「设置 → 默认应用」按文件类型选），之后双击就默认用它，图标也一起变成新图标。
+- **「默认程序」没法由程序硬写**：Windows 的 `UserChoice` 带哈希校验，绕过会被系统重置。所以第一次要在资源管理器里右键任意 PDF →「打开方式」→ 选「咻Do」（或到「设置 → 默认应用」按文件类型选），之后双击就默认用它，图标也一起变成新图标。
 
 被策略拦下的那条命令不影响使用，安装输出里会说明；要彻底干净可以跑 `--uninstall-shell`。
 
@@ -112,7 +112,7 @@
 %LOCALAPPDATA%\rust-pdf-reader\print-queue\<pid>-<纳秒>.txt
 ```
 
-再去抢命名互斥量 `Local\XiuduBatchPrint`：抢到的那个进程是「汇总者」并一直持有互斥量到用户点「打印」为止，后到的进程写完队列就退出。汇总窗口在配置阶段每 180ms 扫一次队列，把后到的文件并进列表并重新排序（窗口高度不受文件数影响，列表固定 5 行、多出来的在框内滚动），所以不管 Explorer 起几个进程，最后只有一个窗口、一份排好序的列表。超过 60 秒没被收走的队列文件按崩溃残留丢弃；取消时把队列 drain 清空。
+再去抢命名互斥量 `Local\XiudoBatchPrint`：抢到的那个进程是「汇总者」并一直持有互斥量到用户点「打印」为止，后到的进程写完队列就退出。汇总窗口在配置阶段每 180ms 扫一次队列，把后到的文件并进列表并重新排序（窗口高度不受文件数影响，列表固定 5 行、多出来的在框内滚动），所以不管 Explorer 起几个进程，最后只有一个窗口、一份排好序的列表。超过 60 秒没被收走的队列文件按崩溃残留丢弃；取消时把队列 drain 清空。
 
 ## 图标
 
@@ -199,7 +199,7 @@ rust-pdf-reader.exe --print a.pdf --page 3 # 单份打印并带上「当前页�
 注册表位置（静态动词，不依赖 COM 外壳扩展）：
 
 ```
-HKCU\Software\Classes\SystemFileAssociations\.pdf\shell\XiuduBatchPrint
+HKCU\Software\Classes\SystemFileAssociations\.pdf\shell\XiudoBatchPrint
     (默认)          = 打印
     MultiSelectModel= Player
     Icon            = "<exe 路径>",0
@@ -228,16 +228,16 @@ rust-pdf-reader.exe --info  <input.pdf> [关键词]            # 打印页数/�
 ```powershell
 cargo build --release
 & "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe" installer\xiudo.iss
-# 产物：dist\咻DO-1.0.0-x64-安装包.exe
+# 产物：dist\咻Do-1.0.0-x64-安装包.exe
 ```
 
-装到 `C:\Program Files\咻DO\`，内容是 `咻DO.exe`（发布 exe 改名而来）、`pdfium.dll`、`pdf-file.ico`、`README.md`。需要管理员权限（UAC 弹一次）。安装流程里会：
+装到 `C:\Program Files\咻Do\`，内容是 `咻Do.exe`（发布 exe 改名而来）、`pdfium.dll`、`pdf-file.ico`、`README.md`。需要管理员权限（UAC 弹一次）。安装流程里会：
 
-1. 以**当前用户**身份跑一次 `咻DO.exe --install-shell`，写用户级文件关联和资源管理器右键「打印」动词（路径指到 `C:\Program Files\咻DO\咻DO.exe`）；
-2. 写机器级默认程序声明：`HKLM\Software\Xiudu.Pdf\Capabilities`、`HKLM\Software\RegisteredApplications`、`HKLM\Software\Classes\.pdf\OpenWithProgids`、`HKLM\Software\Classes\Applications\咻DO.exe`，让咻DO 出现在「设置 → 默认应用」列表里；每一条都单独 `try/except` 包住，某条被策略挡住只记日志、不中断安装（详见安装日志 `/LOG=`）；
+1. 以**当前用户**身份跑一次 `咻Do.exe --install-shell`，写用户级文件关联和资源管理器右键「打印」动词（路径指到 `C:\Program Files\咻Do\咻Do.exe`）；
+2. 写机器级默认程序声明：`HKLM\Software\Xiudo.Pdf\Capabilities`、`HKLM\Software\RegisteredApplications`、`HKLM\Software\Classes\.pdf\OpenWithProgids`、`HKLM\Software\Classes\Applications\咻Do.exe`，让咻Do 出现在「设置 → 默认应用」列表里；每一条都单独 `try/except` 包住，某条被策略挡住只记日志、不中断安装（详见安装日志 `/LOG=`）；
 3. 打开系统「默认应用」设置页。
 
-> 最后那一步「把咻DO 设为默认 PDF 打开程序」只能用户自己点：`UserChoice` 带扩展名哈希签名，任何程序（包括安装器）都写不进去。卸载时 `--uninstall-shell` 清用户级关联，`[Code]` 再清机器级关联和可能残留的 `UserChoice`。
+> 最后那一步「把咻Do 设为默认 PDF 打开程序」只能用户自己点：`UserChoice` 带扩展名哈希签名，任何程序（包括安装器）都写不进去。卸载时 `--uninstall-shell` 清用户级关联，`[Code]` 再清机器级关联和可能残留的 `UserChoice`。
 
 卸载不留下垃圾：`installer/xiudo.iss` 的 `[UninstallDelete]` 会把程序留下的三个位置一起删干净——`%APPDATA%\rust-pdf-reader`（偏好 `prefs.txt`）、`%LOCALAPPDATA%\rust-pdf-reader`（打印队列）、`{app}`（安装目录，包括运行时生成的零碎文件），再加上 Inno 自己登记的快捷方式和注册项。
 
@@ -327,7 +327,7 @@ tools/
   gen-proicons.mjs    ProIcons 的 ESM 模块 → 白色 SVG（assets/icons-svg/）
   svg2png.mjs         SVG → 128px 白色 PNG（assets/icons/，依赖 @resvg/resvg-js）
   bump-version.ps1    提交前自动升 patch 版本（同步 Cargo.toml / Cargo.lock / 安装包脚本）
-  make_logo.ps1       旧的「咻DO」字标绘制脚本（已被红色 PDF 图标取代，留档）
+  make_logo.ps1       旧的「咻Do」字标绘制脚本（已被红色 PDF 图标取代，留档）
 docs/          界面与打印截图
 dist/          安装包产物（gitignore，不入库）
 pdfium/        运行时动态库
@@ -346,7 +346,7 @@ pdfium/        运行时动态库
 - **打印**（`src/print.rs`，`windows-sys`）：不调 `PrintDlgW`，打印机由界面下拉框给出名字——`EnumPrintersW`（本机+网络，`PRINTER_INFO_4W`）列打印机、`GetDefaultPrinterW` 取默认值；`CreateDCW(null, 名字, …)` 直接拿该打印机的 `HDC`，`GetDeviceCaps` 取 `LOGPIXELSX/Y` 与可打印区 `HORZRES/VERTRES`，每页按纸张 DPI 算目标像素、等比缩放（「适合页面」，或「实际大小 1:1」）后居中，`pdfium` 渲染出的未预乘 RGBA 先合成到白底、转 BGRA 的 `BITMAPINFOHEADER`（`biHeight` 取负表示自上而下），再用 `StretchDIBits`（`HALFTONE`）贴进纸张，`StartPage/EndPage` 逐页提交，`EndDoc` 交给打印队列；份数不依赖驱动的排序功能，自己循环输出保证张数。`DOCINFO` 只写文件主名，避免「打印到 PDF」的默认文件名带应用后缀。
 - **共用打印表单**（`src/printform.rs`）：`PrintForm` 管打印机枚举、份数、范围（全部 / 当前页 / 自定义）、方向与缩放，`FormScope` 只描述这次是单份还是批量（批量模式下没有「当前页」）；表单里不放任何说明文字，选中项一律纯白底 + 细边框 + 黑字，`取消 / 打印` 由窗口底部按钮栏画（`theme::primary_button` / `secondary_button` 自绘底板 + 居中文字），不再塞在表单列末尾。`ui()` 返回 `FormAction::{None,Cancel,Print}`，只有独立打印窗口调它（阅读器的 `Ctrl+P` 也是把文件和页码交给这个窗口），所以全应用只有一套打印页。
 - **批量打印窗口**（`src/printwin.rs`）：`launch()` 处理 `--print`（可带 `--page N`），只创建一个 650px 宽、可缩放的 viewport（`with_resizable(true)` + 底部按钮栏），不构造 `ReaderApp`、不加载 PDF 页面；窗口里只有文件名列表 + 表单：预览列吃掉剩余宽度和全部高度，表单列固定 366；内容按可用高度排布、不设外层滚动区（列表高度不够时少露几行，列表自己滚），最小内尺寸兜住表单不被切。开窗高度 = 实测标题栏 + max(预览基准高, 表单自然高 + 列表高) + 实测按钮栏；列表最高 5 行，所以文件多少都不会把窗口越撑越大。之后只在内容变化时微调，用户拉过窗口就彻底交给他（`track_resize` / `auto_fit`）。阅读器的 `Ctrl+P` 就是 `Command::new(current_exe).args(["--print", 文件, "--page", 当前页])`，所以两个入口共用这一个窗口。点「打印」后 `tick()` 每帧推进一个文件（pdfium 是进程级单例，文档句柄不能跨线程，所以串行），完成后汇总「已发送 N 张」，无失败则 1.4s 后自动退出。
-- **注册表写入**（`src/reg.rs`）：`RegCreateKeyExW` / `RegSetValueExW` / `RegDeleteValueW` 只写 `HKCU`；权限按「写值 + 建子键」申请，失败退到「只写值」（系统托管的 `.pdf\*` 键只给了这一项）；改完调 `SHChangeNotify(SHCNE_ASSOCCHANGED)` 让资源管理器立刻重读图标。文件关联与图标在 `src/assoc.rs`。- **右键菜单**（`src/shell.rs`）：写 `HKCU\Software\Classes\SystemFileAssociations\.pdf\shell\XiuduBatchPrint`，默认值即菜单文字（「打印」），`MultiSelectModel=Player` 声明支持多选，`command` 为 `"<exe>" --print "%1"`。静态动词足以覆盖「多选 PDF 右键打印」，不需要写 `IShellExtInit` / `IContextMenu` 那套 COM 外壳扩展，也不用管理员权限。
+- **注册表写入**（`src/reg.rs`）：`RegCreateKeyExW` / `RegSetValueExW` / `RegDeleteValueW` 只写 `HKCU`；权限按「写值 + 建子键」申请，失败退到「只写值」（系统托管的 `.pdf\*` 键只给了这一项）；改完调 `SHChangeNotify(SHCNE_ASSOCCHANGED)` 让资源管理器立刻重读图标。文件关联与图标在 `src/assoc.rs`。- **右键菜单**（`src/shell.rs`）：写 `HKCU\Software\Classes\SystemFileAssociations\.pdf\shell\XiudoBatchPrint`，默认值即菜单文字（「打印」），`MultiSelectModel=Player` 声明支持多选，`command` 为 `"<exe>" --print "%1"`。静态动词足以覆盖「多选 PDF 右键打印」，不需要写 `IShellExtInit` / `IContextMenu` 那套 COM 外壳扩展，也不用管理员权限。
 - **打印方向、缩放与色彩**（`src/print.rs`）：`Scale{FitPage,Actual,Custom}` + `Orientation{Auto,Portrait,Landscape}` + `ColorMode{Color,Mono}`。想要的纸张方向 = 自动跟页面 / 纵向 / 横向，靠 `DEVMODE` 下发到驱动（`DocumentPropertiesW` 取默认 → 改 `dmOrientation`、`dmColor` → `CreateDCW` 第 4 参传入）；`DM_COLOR` 只在 `DeviceCapabilitiesW(DC_COLORDEVICE)` 返回 1 的彩色机上才下发。方向只决定纸张朝向，**页面位图永远正向输出、不做任何旋转**：纸和页比例不符时按可打印区 `HORZRES/VERTRES` 与页面尺寸算等比缩放、居中贴图，多出来的地方留白，超出部分由 GDI 裁边——这条换算在打印和预览里是同一套，所以预览画的就是印出来的样子。
 - **文件列表拖拽与滚动**（`src/printwin.rs` 的 `show_file_list`）：列表不用 `ScrollArea` 而是自己算几何——框内固定 5 行高（`LIST_VISIBLE_ROWS`），内容坐标 = 行索引 × `LIST_ROW_H`，滚轮/边缘自动滚动只改一个 `scroll` 偏移。每行当前视觉位置存在 `anim` 里，每帧向目标位置插值（0.35 缓动）并 `request_repaint`，所以拖动时被拖那行直接跟手、其它行带着动画让位；松手按拖动过程中算出的 `order` 落位。`×` 与行拖拽区互不重叠，按下判定同时看 widget 状态与落点坐标，避免列表每帧重建把拖拽状态抖掉。
 - **预览联动**（`src/printform.rs`）：`PrintForm::sheet_fit(page)` 把「方向 + 缩放」换算成 `SheetFit{paper, content}`（pt 单位、可打印区按纸面缩 4%），`Preview::show` 用它在浅灰底板上画投影纸片，内容用 `painter.image` 正向贴图、`with_clip_rect(纸面)` 裁边。`PreviewNav{file_index,file_count}` 传入后，`Preview` 会在纸片左右两侧画悬浮圆箭头，并在左下角标出「文件序号 / 文件总数」（只有一个文件时不出现）；`Preview::show` 返回 `Option<PreviewStep>`（`PrevFile` / `NextFile`），箭头点击、滚轮（120ms 节流）都走这条路，窗口收到后调 `printwin::step_preview` 重新取图。

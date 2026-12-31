@@ -1,4 +1,4 @@
-//! 咻DO · 一个用 Rust 写的桌面 PDF 阅读器（咻的一下就好了）
+//! 咻Do · 一个用 Rust 写的桌面 PDF 阅读器（咻的一下就好了）
 //!
 //! 分工：
 //! - `engine`：pdfium 绑定，负责栅格化、文本检索、书签
@@ -32,7 +32,7 @@ use engine::{Engine, PdfDoc, SearchHit};
 use prefs::ZoomMode;
 use theme::{Icon, TEXT, TEXT_WEAK};
 
-const APP_TITLE: &str = "咻DO · PDF 阅读器";
+const APP_TITLE: &str = "咻Do · PDF 阅读器";
 const MIN_ZOOM: f32 = 0.2;
 const MAX_ZOOM: f32 = 8.0;
 /// 滚轮累积超过该阈值才翻页，避免触控板轻微滑动就跳页
@@ -1413,7 +1413,7 @@ impl ReaderApp {
 
             ui.add_space(10.0);
             ui.label(
-                egui::RichText::new("咻DO")
+                egui::RichText::new("咻Do")
                     .size(28.0)
                     .strong()
                     .color(TEXT),

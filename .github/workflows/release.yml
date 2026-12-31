@@ -86,12 +86,12 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.ver.outputs.tag }}
-          name: 咻DO ${{ steps.ver.outputs.version }}
+          name: 咻Do ${{ steps.ver.outputs.version }}
           body: |
             Windows x64 版本（需要 64 位 Windows 10/11；`pdfium.dll` 只有 64 位，32 位系统跑不了）。
 
-            **安装**：下载 `咻DO-${{ steps.ver.outputs.version }}-x64-安装包.exe`，装到 `C:\Program Files\咻DO`。
-            装完在「设置 → 默认应用」里把咻DO 点成默认 PDF 阅读器即可（系统不允许程序代写这个选择）。
+            **安装**：下载 `咻Do-${{ steps.ver.outputs.version }}-x64-安装包.exe`，装到 `C:\Program Files\咻Do`。
+            装完在「设置 → 默认应用」里把咻Do 点成默认 PDF 阅读器即可（系统不允许程序代写这个选择）。
 
             **便携**：`rust-pdf-reader.exe` 是免安装主程序，但必须和 `pdfium.dll` 放在同一目录才能打开 PDF。
 

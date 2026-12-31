@@ -1,6 +1,6 @@
 [package]
 name = "rust-pdf-reader"
-version = "1.2.2"
+version = "1.2.3"
 edition = "2024"
 description = "基于 Rust + egui + pdfium 的桌面 PDF 阅读器"
 

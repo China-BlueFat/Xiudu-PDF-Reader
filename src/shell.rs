@@ -13,7 +13,7 @@
 use crate::reg;
 
 /// 动词的注册表位置（HKCU 下，对当前用户生效）
-const VERB_KEY: &str = "Software\\Classes\\SystemFileAssociations\\.pdf\\shell\\XiuduBatchPrint";
+const VERB_KEY: &str = "Software\\Classes\\SystemFileAssociations\\.pdf\\shell\\XiudoBatchPrint";
 /// 右键菜单里显示的名字
 pub const MENU_LABEL: &str = "打印";
 

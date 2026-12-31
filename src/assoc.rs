@@ -1,4 +1,4 @@
-//! 把咻DO 登记成 PDF 的打开方式，并让 `.pdf` 文件用专属图标。
+//! 把咻Do 登记成 PDF 的打开方式，并让 `.pdf` 文件用专属图标。
 //!
 //! 分两块写：
 //! 1. **应用条目**（`Software\Classes\Applications\rust-pdf-reader.exe`）——Explorer
@@ -6,7 +6,7 @@
 //!    `FriendlyAppName` 和 `DefaultIcon`。本机策略（安全软件）会拦
 //!    `Classes\<ProgID>\shell\open\command`，但 `Applications\…\shell\open\command`
 //!    放行，所以真正能让双击打开的是这一条。
-//! 2. **ProgID** `Xiudu.Pdf`——类型名 + `DefaultIcon`（`.pdf` 换成新图标就靠它）。
+//! 2. **ProgID** `Xiudo.Pdf`——类型名 + `DefaultIcon`（`.pdf` 换成新图标就靠它）。
 //!    它的 `shell\open\command` 能写就写，被拦下不算失败，反正应用条目已经兜住。
 //!
 //! 「默认应用」本身没法由程序硬写（Windows 的 UserChoice 带哈希校验），只能把候选
@@ -21,9 +21,9 @@ use crate::reg;
 const PDF_ICO: &[u8] = include_bytes!("../assets/pdf-file.ico");
 
 /// ProgID：注册表里的类型标识
-pub const PROG_ID: &str = "Xiudu.Pdf";
+pub const PROG_ID: &str = "Xiudo.Pdf";
 /// 程序在系统里显示的名字
-pub const APP_NAME: &str = "咻DO";
+pub const APP_NAME: &str = "咻Do";
 /// 类型在属性里显示的名字
 const TYPE_NAME: &str = "PDF 文档";
 
@@ -109,11 +109,11 @@ pub fn install() -> Result<Report> {
         }
     }
 
-    // ---- 4. 默认应用候选（设置 → 默认应用 里能按类型选咻DO）----
+    // ---- 4. 默认应用候选（设置 → 默认应用 里能按类型选咻Do）----
     let caps = format!("Software\\{PROG_ID}\\Capabilities");
     reg::set_value(&caps, "", APP_NAME)?;
     reg::set_value(&caps, "ApplicationName", APP_NAME)?;
-    reg::set_value(&caps, "ApplicationDescription", "咻DO PDF 阅读器")?;
+    reg::set_value(&caps, "ApplicationDescription", "咻Do PDF 阅读器")?;
     reg::set_value(&format!("{caps}\\FileAssociations"), ".pdf", PROG_ID)?;
     reg::set_value("Software\\RegisteredApplications", APP_NAME, &caps)?;
 
@@ -138,10 +138,10 @@ pub fn uninstall() -> Result<()> {
         "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts\\.pdf\\OpenWithProgids",
         PROG_ID,
     )?;
-    reg::delete_value("Software\\Classes\\.pdf\\OpenWithList", "咻DO")?;
+    reg::delete_value("Software\\Classes\\.pdf\\OpenWithList", "咻Do")?;
     reg::delete_value(
         "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts\\.pdf\\OpenWithList",
-        "咻DO",
+        "咻Do",
     )?;
     reg::delete_value("Software\\RegisteredApplications", APP_NAME)?;
     reg::delete_tree(&format!("Software\\{PROG_ID}"))?;

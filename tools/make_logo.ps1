@@ -1,4 +1,4 @@
-# 生成「咻DO」应用 logo 源图（1024×1024，PNG）。
+# 生成「咻Do」应用 logo 源图（1024×1024，PNG）。
 #
 # 为什么用脚本画而不是 AI 出图：字标必须逐字清晰、可复现，
 # 交给图像模型经常把「咻」画糊或者多出笔画，脚本画出来的字标在任何尺寸都干净。
@@ -54,7 +54,7 @@ $g.SetClip($tile)
 $g.FillPath($glowBrush, $glow)
 $g.ResetClip()
 
-# ---------- 字标：咻DO ----------
+# ---------- 字标：咻Do ----------
 $fontCjk = New-Object System.Drawing.Font "Microsoft YaHei UI", 300, ([System.Drawing.FontStyle]::Bold), ([System.Drawing.GraphicsUnit]::Pixel)
 $fontLat = New-Object System.Drawing.Font "Segoe UI", 300, ([System.Drawing.FontStyle]::Bold), ([System.Drawing.GraphicsUnit]::Pixel)
 $white = [System.Drawing.Brushes]::White

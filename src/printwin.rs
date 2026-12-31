@@ -27,8 +27,8 @@ use crate::print;
 use crate::printform::{self, FormAction, FormScope, PrintForm};
 use crate::theme::{self, TEXT, TEXT_WEAK};
 
-/// 窗口标题
-const WINDOW_TITLE: &str = "打印";
+/// 窗口标题（标题栏上显示软件名，页面里头仍写「打印」）
+const WINDOW_TITLE: &str = "咻Do";
 /// 开窗默认宽度：预览 236 + 间距 14 + 表单 366 + 两侧边距
 const WINDOW_WIDTH: f32 = 650.0;
 /// 标题栏高度（标题 + 文件名）：首帧估算值，之后用实测值
@@ -213,26 +213,50 @@ fn anim_key() -> egui::Id {
     egui::Id::new("print-file-list-anim")
 }
 
+/// 按下时的指针位置：靠它区分「单击」和「真的在拖」
+fn press_key() -> egui::Id {
+    egui::Id::new("print-file-list-press")
+}
+
+/// 这次按下是否已经真的拖起来了（挪过 egui 的拖拽阈值）
+fn armed_key() -> egui::Id {
+    egui::Id::new("print-file-list-armed")
+}
+
+/// 文件列表这一帧的结果
+struct FileListResult {
+    /// 删了文件或换了顺序
+    changed: bool,
+    /// 单击了某一行：左边预览要切到它
+    focus: Option<usize>,
+    /// 拖动换过位置：从哪挪到了哪，预览要跟着同一个文件走
+    moved: Option<(usize, usize)>,
+}
+
 /// 待打印的文件列表：多文件才画。顺序就是打印顺序（从上往下）。
 ///
 /// 行上鼠标移上去会在右侧露出一个 ×，点了把该文件从这次任务里剔掉；
-/// 按住一行上下拖可以调顺序——拖起来的那行跟着鼠标走，其它行实时让出位置，
-/// 松手就按当前落点定序。默认顺序仍按文件名自然序排好。
+/// 单击某一行把这行文件交给左边预览；按住一行上下拖（挪出 [DRAG_GATE] 像素）
+/// 才是调顺序——拖起来的那行跟着鼠标走，其它行实时让出位置，松手按当前落点定序。
+/// 默认顺序仍按文件名自然序排好。
 ///
 /// 列表固定露 [LIST_VISIBLE_ROWS] 行，文件再多也不撑大窗口，只在框内滚动；
 /// 窗口被拖矮时按 `rows` 少露几行，保证内容始终填满窗口、不顶出外层滚动条。
-///
-/// 返回 `true` 表示这一帧改过列表（删了文件或换了顺序），调用方要顺手
-/// 清掉预览缓存、重新计算窗口高度。
-fn show_file_list(ui: &mut egui::Ui, paths: &mut Vec<PathBuf>, rows: usize) -> bool {
+fn show_file_list(ui: &mut egui::Ui, paths: &mut Vec<PathBuf>, rows: usize) -> FileListResult {
     if paths.len() <= 1 {
         // 单文件不画列表，顺手清掉滚动位置，下次多文件从顶部开始
         ui.data_mut(|data| data.remove::<f32>(scroll_key()));
         ui.data_mut(|data| data.remove::<Vec<f32>>(anim_key()));
-        return false;
+        return FileListResult {
+            changed: false,
+            focus: None,
+            moved: None,
+        };
     }
 
     let mut changed = false;
+    let mut focus: Option<usize> = None;
+    let mut moved: Option<(usize, usize)> = None;
     let mut remove: Option<usize> = None;
     let mut move_op: Option<(usize, usize)> = None;
 
@@ -262,7 +286,27 @@ fn show_file_list(ui: &mut egui::Ui, paths: &mut Vec<PathBuf>, rows: usize) -> b
             let mut scroll = ui
                 .data(|data| data.get_temp::<f32>(scroll_key()))
                 .unwrap_or(0.0);
-            let mut dragging = ui.data(|data| data.get_temp::<usize>(drag_key()));
+            let any_down = ui.input(|input| input.pointer.any_down());
+            // egui 自己判断「按住并挪过阈值」才算拖拽，省得我们跟着鼠标算像素
+            let decided = ui.input(|input| input.pointer.is_decidedly_dragging());
+            let candidate = ui
+                .data(|data| data.get_temp::<usize>(drag_key()))
+                .filter(|_| any_down || released);
+            let mut armed = ui.data(|data| data.get_temp::<bool>(armed_key()).unwrap_or(false));
+            if candidate.is_some() && decided {
+                armed = true;
+                ui.data_mut(|data| data.insert_temp(armed_key(), true));
+            }
+            if candidate.is_none() {
+                ui.data_mut(|data| {
+                    data.remove::<usize>(drag_key());
+                    data.remove::<egui::Pos2>(press_key());
+                    data.remove::<bool>(armed_key());
+                });
+                armed = false;
+            }
+            // 松手那一帧「是否拖过」只能靠之前的记录，所以用 armed 而不是本次的 decided
+            let dragging = candidate.filter(|_| armed);
             let over_list = pointer.map(|pos| area.contains(pos)).unwrap_or(false);
 
             // 滚轮滚的是这个列表本身（列表外面才滚整页）
@@ -343,7 +387,7 @@ fn show_file_list(ui: &mut egui::Ui, paths: &mut Vec<PathBuf>, rows: usize) -> b
                 ));
             }
 
-            let mut animating = dragging.is_some();
+            let animating = dragging.is_some();
             for index in 0..count {
                 let rect = row_rects[index];
                 // 滚出可视区的行不参与交互，但还是留个 rect 供落点判断
@@ -374,11 +418,15 @@ fn show_file_list(ui: &mut egui::Ui, paths: &mut Vec<PathBuf>, rows: usize) -> b
                 let pressed_here = pointer
                     .map(|pos| drag_rect.contains(pos) && !close_rect.contains(pos))
                     .unwrap_or(false);
-                if dragging.is_none() && (row.is_pointer_button_down_on() || (pressed && pressed_here))
+                if candidate.is_none() && (row.is_pointer_button_down_on() || (pressed && pressed_here))
                 {
-                    dragging = Some(index);
-                    ui.data_mut(|data| data.insert_temp(drag_key(), index));
-                    animating = true;
+                    // 只记下「在哪一行按下的」和按下位置；挪出 DRAG_GATE 才真的开始拖
+                    ui.data_mut(|data| {
+                        data.insert_temp(drag_key(), index);
+                        if let Some(pos) = pointer {
+                            data.insert_temp(press_key(), pos);
+                        }
+                    });
                 }
 
                 let is_source = dragging == Some(index);
@@ -484,16 +532,28 @@ fn show_file_list(ui: &mut egui::Ui, paths: &mut Vec<PathBuf>, rows: usize) -> b
                 );
             }
 
-            // 松手：按当前落点定序（拖动过程中算出的 order 就是结果）
+            // 松手：真的拖过就按落点定序；没挪动就是单击，把预览切到这行。
+            // 这里重新读一次暂存状态：按下和松开可能落在同一帧里，帧初那份是旧的。
             if released {
-                if let Some(from) = dragging {
-                    let landing = order.iter().position(|&item| item == from).unwrap_or(from);
-                    if landing != from {
-                        move_op = Some((from, landing));
+                let latest = ui.data(|data| data.get_temp::<usize>(drag_key()));
+                let latest_armed = ui
+                    .data(|data| data.get_temp::<bool>(armed_key()))
+                    .unwrap_or(false);
+                if let Some(from) = latest {
+                    if latest_armed {
+                        let landing = order.iter().position(|&item| item == from).unwrap_or(from);
+                        if landing != from {
+                            move_op = Some((from, landing));
+                        }
+                    } else if from < count {
+                        focus = Some(from);
                     }
                 }
                 // 清掉暂存状态，下一帧读到的就是 None
-                ui.data_mut(|data| data.remove::<usize>(drag_key()));
+                ui.data_mut(|data| {
+                    data.remove::<usize>(drag_key());
+                    data.remove::<bool>(armed_key());
+                });
             }
             if animating {
                 ui.ctx().request_repaint();
@@ -509,15 +569,21 @@ fn show_file_list(ui: &mut egui::Ui, paths: &mut Vec<PathBuf>, rows: usize) -> b
             // 拖拽的结果放到循环外执行，收敛掉修改列表的可变借用
             if let Some((from, slot)) = move_op {
                 if from < paths.len() {
-                    let moved = paths.remove(from);
-                    paths.insert(slot.min(paths.len()), moved);
+                    let file = paths.remove(from);
+                    let landing = slot.min(paths.len());
+                    paths.insert(landing, file);
                     changed = true;
+                    moved = Some((from, landing));
                     ui.data_mut(|data| data.remove::<Vec<f32>>(anim_key()));
                 }
             }
         });
     ui.add_space(10.0);
-    changed
+    FileListResult {
+        changed,
+        focus,
+        moved,
+    }
 }
 
 /// 打印进度（每帧推进一个文件，和阅读器里的批量打印同一个套路）
@@ -928,6 +994,8 @@ impl PrintWindow {
         let report = self.report.is_some();
 
         let bar = egui::Panel::bottom(egui::Id::new("print-buttons"))
+            // 面板自己那条贯穿全宽的边界线不画：分隔只留按钮上方那一条
+            .show_separator_line(false)
             .frame(egui::Frame::NONE.fill(theme::SURFACE).inner_margin(Margin {
                 left: 14,
                 right: 14,
@@ -1103,6 +1171,8 @@ impl eframe::App for PrintWindow {
                 };
                 let mut step = None;
                 let mut list_changed = false;
+                let mut focus_file: Option<usize> = None;
+                let mut moved_file: Option<(usize, usize)> = None;
                 let preview = &mut self.preview;
                 let paths = &mut self.paths;
                 let form = &mut self.form;
@@ -1130,8 +1200,15 @@ impl eframe::App for PrintWindow {
                         egui::Layout::top_down(egui::Align::Min),
                         |ui| {
                             ui.set_width(form_w);
-                            if show_file_list(ui, paths, list_rows) {
+                            let list = show_file_list(ui, paths, list_rows);
+                            if list.changed {
                                 list_changed = true;
+                            }
+                            if list.focus.is_some() {
+                                focus_file = list.focus;
+                            }
+                            if list.moved.is_some() {
+                                moved_file = list.moved;
                             }
                             form.ui(ui, &scope);
                         },
@@ -1142,6 +1219,26 @@ impl eframe::App for PrintWindow {
                 if let Some(direction) = step {
                     self.step_preview(direction);
                     ctx.request_repaint();
+                }
+                // 列表里点了文件名：左边预览切到那个文件
+                if let Some(index) = focus_file {
+                    if index < self.paths.len() && index != self.preview_file {
+                        self.preview_file = index;
+                        self.preview_doc = None;
+                        self.preview.reset();
+                        self.ensure_preview(&ctx);
+                        ctx.request_repaint();
+                    }
+                }
+                // 拖过顺序：预览跟着原来那个文件走到新位置，不跟着索引乱跳
+                if let Some((from, to)) = moved_file {
+                    if self.preview_file == from {
+                        self.preview_file = to;
+                    } else if from < self.preview_file && self.preview_file <= to {
+                        self.preview_file -= 1;
+                    } else if to <= self.preview_file && self.preview_file < from {
+                        self.preview_file += 1;
+                    }
                 }
                 // 列表里删了文件或拖过顺序：记为「用户自己排过」，并把预览挪到有效文件上
                 if list_changed {
@@ -1274,7 +1371,7 @@ impl Collector {
         use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
         use windows_sys::Win32::System::Threading::CreateMutexW;
 
-        let name: Vec<u16> = "Local\\XiuduBatchPrint\0".encode_utf16().collect();
+        let name: Vec<u16> = "Local\\XiudoBatchPrint\0".encode_utf16().collect();
         let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
         if handle.is_null() {
             // 拿不到互斥量时直接用本进程的文件，别把打印功能搞没了
